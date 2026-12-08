@@ -26,6 +26,11 @@ Figures for presenting these results are in `docs/perf-figures/`, made by
 7. verification relative to RustCrypto (§2.5);
 8. binary size (F11).
 
+These show the state before the improvements (§7). `benches/plots/make_before_after.py` draws
+1, 4, 5 and 7 again with the measured "after" next to them (`*-before-after.png`), and AES-GCM
+encryption against RustCrypto alone (`2-encryption-before-after.png`, from a single-session
+measurement of before, after and RustCrypto: `perf-results/2026-11-25-macos-m4pro-gcm-baseline/`).
+
 ## 1. Setup
 
 - Machine: Apple M4 Pro, 12 cores, macOS (Darwin 25.5), rustc 1.98.1, release profile.

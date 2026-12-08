@@ -1,0 +1,12 @@
+[package]
+name = "gcm-l0"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+
+# Standalone: not part of the agilecrypto workspace.
+[workspace]
