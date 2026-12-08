@@ -29,7 +29,13 @@ src/app/        orchestrators: one method per use case, over domain traits
 src/domain/     core (shared vocabulary), key, policy, template, provider,
                 crypto; a domain uses only core and itself
 src/adapters/   implementations of domain traits (storage, providers)
+src/wire/       the published byte formats (metadata, scopes)
 ```
+
+The model has types of its own. The generated API types (`src/proto`,
+from the descriptor citius-c-api pins) appear only at the edges: `wire`,
+`ffi`, and the catalog loader (`adapters/storage/catalog.rs`), which reads
+the template catalog's protobuf JSON.
 
 ## Build and test
 

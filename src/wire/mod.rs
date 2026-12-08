@@ -4,4 +4,5 @@
 //! and `ffi`; a domain never encodes or decodes (tests/architecture.rs).
 
 pub mod metadata;
+pub mod scope;
 mod vocabulary;

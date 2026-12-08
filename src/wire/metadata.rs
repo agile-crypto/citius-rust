@@ -16,8 +16,8 @@
 
 use prost::Message;
 
-use crate::domain::core::{Code, Error};
-use crate::proto::api::{self, provider_output::AlgorithmOutput};
+use crate::domain::core::{AlgorithmOutput, Code, Error, HashAlgorithm, OperationMetadata, ProviderOutput};
+use crate::proto::api::{self, provider_output::AlgorithmOutput as Arm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -47,15 +47,10 @@ fn vendor_unsupported() -> Error {
 }
 
 /// The metadata in `enc`, encoding byte first.
-pub fn encode(md: &api::OperationMetadata, enc: MetadataEncoding) -> Result<Vec<u8>, Error> {
+pub fn encode(md: &OperationMetadata, enc: MetadataEncoding) -> Result<Vec<u8>, Error> {
     let mut out = vec![enc as u8];
     match enc {
-        MetadataEncoding::Protobuf => {
-            match arm(md)? {
-                AlgorithmOutput::VendorOutput(_) => return Err(vendor_unsupported()),
-                _ => md.encode(&mut out).expect("a Vec grows as needed"),
-            }
-        }
+        MetadataEncoding::Protobuf => to_proto(md).encode(&mut out).expect("a Vec grows as needed"),
         MetadataEncoding::WireV1 => wire::encode(md, &mut out)?,
     }
     Ok(out)
@@ -63,7 +58,7 @@ pub fn encode(md: &api::OperationMetadata, enc: MetadataEncoding) -> Result<Vec<
 
 /// Decodes `encoded`, encoding byte first; `enc` must match that byte (the
 /// byte is authoritative, the argument catches a caller that lost track).
-pub fn decode(enc: MetadataEncoding, encoded: &[u8]) -> Result<api::OperationMetadata, Error> {
+pub fn decode(enc: MetadataEncoding, encoded: &[u8]) -> Result<OperationMetadata, Error> {
     let (&first, body) = encoded.split_first().ok_or_else(|| invalid("empty metadata"))?;
     if first != enc as u8 {
         return Err(invalid(format!("metadata is encoded as {first}, not {}", enc as u8)));
@@ -72,17 +67,15 @@ pub fn decode(enc: MetadataEncoding, encoded: &[u8]) -> Result<api::OperationMet
 }
 
 /// Decodes a body without its encoding byte, as an envelope holds it.
-pub fn decode_body(enc: MetadataEncoding, body: &[u8]) -> Result<api::OperationMetadata, Error> {
-    let md = match enc {
+pub fn decode_body(enc: MetadataEncoding, body: &[u8]) -> Result<OperationMetadata, Error> {
+    match enc {
         MetadataEncoding::Protobuf => {
             canonical::check(body, canonical::OPERATION_METADATA)?;
-            api::OperationMetadata::decode(body).map_err(|e| invalid(format!("metadata does not decode: {e}")))?
+            let md = api::OperationMetadata::decode(body)
+                .map_err(|e| invalid(format!("metadata does not decode: {e}")))?;
+            from_proto(md)
         }
-        MetadataEncoding::WireV1 => wire::decode(body)?,
-    };
-    match arm(&md)? {
-        AlgorithmOutput::VendorOutput(_) => Err(vendor_unsupported()),
-        _ => Ok(md),
+        MetadataEncoding::WireV1 => wire::decode(body),
     }
 }
 
@@ -119,26 +112,79 @@ pub fn split_envelope(envelope: &[u8]) -> Result<(MetadataEncoding, &[u8], &[u8]
     Ok((enc, body, ciphertext))
 }
 
-/// The output arm; metadata without one is invalid (an unset oneof is a
-/// provider bug, and no consumer could interpret it).
-pub fn arm(md: &api::OperationMetadata) -> Result<&AlgorithmOutput, Error> {
-    md.provider_output
-        .as_ref()
-        .and_then(|p| p.algorithm_output.as_ref())
-        .ok_or_else(|| invalid("metadata has no provider output kind"))
-}
-
 /// The proto field number of an output arm (= `agc_algorithm_output_kind`).
 pub fn kind(a: &AlgorithmOutput) -> u8 {
     match a {
-        AlgorithmOutput::NoOutput(_) => 10,
-        AlgorithmOutput::AeadOutput(_) => 11,
-        AlgorithmOutput::BlockCipherOutput(_) => 12,
-        AlgorithmOutput::CounterModeOutput(_) => 13,
-        AlgorithmOutput::StreamCipherOutput(_) => 14,
-        AlgorithmOutput::KdfOutput(_) => 15,
-        AlgorithmOutput::VendorOutput(_) => 16,
+        AlgorithmOutput::None => 10,
+        AlgorithmOutput::Aead { .. } => 11,
+        AlgorithmOutput::BlockCipher { .. } => 12,
+        AlgorithmOutput::CounterMode { .. } => 13,
+        AlgorithmOutput::StreamCipher { .. } => 14,
+        AlgorithmOutput::Kdf { .. } => 15,
     }
+}
+
+/// The API message of `md`.
+pub fn to_proto(md: &OperationMetadata) -> api::OperationMetadata {
+    api::OperationMetadata {
+        key_version: md.key_version,
+        provider_output: Some(output_to_proto(&md.provider_output)),
+        api_version: md.api_version.clone(),
+        user_context: md.user_context.clone(),
+        digest_hash: md.digest_hash as i32,
+    }
+}
+
+/// The model's metadata. Refuses what no consumer could interpret: no
+/// output kind (an unset oneof is a provider bug), a vendor arm (no
+/// registered provider defines its layout), an unknown digest hash.
+pub fn from_proto(md: api::OperationMetadata) -> Result<OperationMetadata, Error> {
+    let output = md.provider_output.ok_or_else(|| invalid("metadata has no provider output kind"))?;
+    Ok(OperationMetadata {
+        key_version: md.key_version,
+        provider_output: output_from_proto(output)?,
+        api_version: md.api_version,
+        user_context: md.user_context,
+        digest_hash: HashAlgorithm::try_from(md.digest_hash)
+            .map_err(|v| invalid(format!("metadata has an unknown digest hash {v}")))?,
+    })
+}
+
+/// The API message of a provider output.
+pub fn output_to_proto(o: &ProviderOutput) -> api::ProviderOutput {
+    let arm = match &o.output {
+        AlgorithmOutput::None => Arm::NoOutput(api::NoAlgorithmOutput {}),
+        AlgorithmOutput::Aead { nonce, tag_length_bytes } => {
+            Arm::AeadOutput(api::AeadOutput { nonce: nonce.clone(), tag_length_bytes: *tag_length_bytes })
+        }
+        AlgorithmOutput::BlockCipher { iv } => Arm::BlockCipherOutput(api::BlockCipherOutput { iv: iv.clone() }),
+        AlgorithmOutput::CounterMode { counter_block, counter_bits } => Arm::CounterModeOutput(api::CounterModeOutput {
+            counter_block: counter_block.clone(),
+            counter_bits: *counter_bits,
+        }),
+        AlgorithmOutput::StreamCipher { nonce, block_counter } => Arm::StreamCipherOutput(api::StreamCipherOutput {
+            nonce: nonce.clone(),
+            block_counter: block_counter.clone(),
+        }),
+        AlgorithmOutput::Kdf { salt, iv } => Arm::KdfOutput(api::KdfOutput { salt: salt.clone(), iv: iv.clone() }),
+    };
+    api::ProviderOutput { encoding: o.encoding.clone(), algorithm_output: Some(arm) }
+}
+
+/// The model's provider output; refuses an unset or vendor arm.
+pub fn output_from_proto(o: api::ProviderOutput) -> Result<ProviderOutput, Error> {
+    let output = match o.algorithm_output.ok_or_else(|| invalid("metadata has no provider output kind"))? {
+        Arm::NoOutput(_) => AlgorithmOutput::None,
+        Arm::AeadOutput(a) => AlgorithmOutput::Aead { nonce: a.nonce, tag_length_bytes: a.tag_length_bytes },
+        Arm::BlockCipherOutput(b) => AlgorithmOutput::BlockCipher { iv: b.iv },
+        Arm::CounterModeOutput(c) => {
+            AlgorithmOutput::CounterMode { counter_block: c.counter_block, counter_bits: c.counter_bits }
+        }
+        Arm::StreamCipherOutput(c) => AlgorithmOutput::StreamCipher { nonce: c.nonce, block_counter: c.block_counter },
+        Arm::KdfOutput(k) => AlgorithmOutput::Kdf { salt: k.salt, iv: k.iv },
+        Arm::VendorOutput(_) => return Err(vendor_unsupported()),
+    };
+    Ok(ProviderOutput { encoding: o.encoding, output })
 }
 
 /// The strict canonical protobuf check (docs/representing_metadata.md §4.1),
@@ -311,9 +357,8 @@ mod canonical {
 mod wire {
     use std::collections::BTreeMap;
 
-    use super::{AlgorithmOutput, arm, invalid, kind, vendor_unsupported};
-    use crate::domain::core::Error;
-    use crate::proto::api;
+    use super::{AlgorithmOutput, invalid, kind, vendor_unsupported};
+    use crate::domain::core::{Error, HashAlgorithm, OperationMetadata, ProviderOutput};
 
     const ENCODINGS: [&str; 5] = ["", "raw", "der", "jws", "cbor"];
 
@@ -344,39 +389,38 @@ mod wire {
         Ok(())
     }
 
-    pub fn encode(md: &api::OperationMetadata, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub fn encode(md: &OperationMetadata, out: &mut Vec<u8>) -> Result<(), Error> {
         // v1 has no slot for it (docs/representing_metadata.md §6.7, DV-15).
-        if md.digest_hash != api::HashAlgorithm::Unspecified as i32 {
+        if md.digest_hash != HashAlgorithm::Unspecified {
             return Err(invalid("WIRE_V1 cannot express digest_hash: use PROTOBUF for digest signing"));
         }
         let (major, minor) = api_version(&md.api_version)?;
-        let po = md.provider_output.as_ref().expect("arm() checked it");
+        let po = &md.provider_output;
         let encoding_id = ENCODINGS
             .iter()
             .position(|e| *e == po.encoding)
             .ok_or_else(|| invalid(format!("output encoding {:?} cannot be expressed in WIRE_V1", po.encoding)))?;
-        let a = arm(md)?;
+        let a = &po.output;
         let mut output = Vec::new();
         match a {
-            AlgorithmOutput::NoOutput(_) => {}
-            AlgorithmOutput::AeadOutput(o) => {
-                put_bytes(&mut output, &o.nonce, "nonce")?;
-                output.push(u8_val(o.tag_length_bytes, "tag length")?);
+            AlgorithmOutput::None => {}
+            AlgorithmOutput::Aead { nonce, tag_length_bytes } => {
+                put_bytes(&mut output, nonce, "nonce")?;
+                output.push(u8_val(*tag_length_bytes, "tag length")?);
             }
-            AlgorithmOutput::BlockCipherOutput(o) => put_bytes(&mut output, &o.iv, "IV")?,
-            AlgorithmOutput::CounterModeOutput(o) => {
-                put_bytes(&mut output, &o.counter_block, "counter block")?;
-                output.push(u8_val(o.counter_bits, "counter bits")?);
+            AlgorithmOutput::BlockCipher { iv } => put_bytes(&mut output, iv, "IV")?,
+            AlgorithmOutput::CounterMode { counter_block, counter_bits } => {
+                put_bytes(&mut output, counter_block, "counter block")?;
+                output.push(u8_val(*counter_bits, "counter bits")?);
             }
-            AlgorithmOutput::StreamCipherOutput(o) => {
-                put_bytes(&mut output, &o.nonce, "nonce")?;
-                put_bytes(&mut output, &o.block_counter, "block counter")?;
+            AlgorithmOutput::StreamCipher { nonce, block_counter } => {
+                put_bytes(&mut output, nonce, "nonce")?;
+                put_bytes(&mut output, block_counter, "block counter")?;
             }
-            AlgorithmOutput::KdfOutput(o) => {
-                put_bytes(&mut output, &o.salt, "salt")?;
-                put_bytes(&mut output, &o.iv, "IV")?;
+            AlgorithmOutput::Kdf { salt, iv } => {
+                put_bytes(&mut output, salt, "salt")?;
+                put_bytes(&mut output, iv, "IV")?;
             }
-            AlgorithmOutput::VendorOutput(_) => return Err(vendor_unsupported()),
         }
         let uc_count = u8::try_from(md.user_context.len())
             .map_err(|_| invalid("WIRE_V1 holds at most 255 user-context entries"))?;
@@ -430,7 +474,7 @@ mod wire {
         }
     }
 
-    pub fn decode(body: &[u8]) -> Result<api::OperationMetadata, Error> {
+    pub fn decode(body: &[u8]) -> Result<OperationMetadata, Error> {
         let mut r = R(body);
         let (major, minor) = (r.u8()?, r.u8()?);
         let key_version = u32::from_be_bytes(r.take(4)?.try_into().expect("4 bytes"));
@@ -441,18 +485,12 @@ mod wire {
         let output_len = r.u16()?;
         let mut o = R(r.take(output_len)?);
         let output = match kind {
-            10 => AlgorithmOutput::NoOutput(api::NoAlgorithmOutput {}),
-            11 => AlgorithmOutput::AeadOutput(api::AeadOutput { nonce: o.bytes8()?, tag_length_bytes: o.u8()?.into() }),
-            12 => AlgorithmOutput::BlockCipherOutput(api::BlockCipherOutput { iv: o.bytes8()? }),
-            13 => AlgorithmOutput::CounterModeOutput(api::CounterModeOutput {
-                counter_block: o.bytes8()?,
-                counter_bits: o.u8()?.into(),
-            }),
-            14 => AlgorithmOutput::StreamCipherOutput(api::StreamCipherOutput {
-                nonce: o.bytes8()?,
-                block_counter: o.bytes8()?,
-            }),
-            15 => AlgorithmOutput::KdfOutput(api::KdfOutput { salt: o.bytes8()?, iv: o.bytes8()? }),
+            10 => AlgorithmOutput::None,
+            11 => AlgorithmOutput::Aead { nonce: o.bytes8()?, tag_length_bytes: o.u8()?.into() },
+            12 => AlgorithmOutput::BlockCipher { iv: o.bytes8()? },
+            13 => AlgorithmOutput::CounterMode { counter_block: o.bytes8()?, counter_bits: o.u8()?.into() },
+            14 => AlgorithmOutput::StreamCipher { nonce: o.bytes8()?, block_counter: o.bytes8()? },
+            15 => AlgorithmOutput::Kdf { salt: o.bytes8()?, iv: o.bytes8()? },
             16 => return Err(vendor_unsupported()),
             other => return Err(invalid(format!("WIRE_V1 metadata has an unknown output kind {other}"))),
         };
@@ -472,12 +510,12 @@ mod wire {
         if !r.0.is_empty() {
             return Err(invalid("WIRE_V1 metadata has trailing bytes"));
         }
-        Ok(api::OperationMetadata {
+        Ok(OperationMetadata {
             key_version,
-            provider_output: Some(api::ProviderOutput { encoding: encoding.to_owned(), algorithm_output: Some(output) }),
+            provider_output: ProviderOutput { encoding: encoding.to_owned(), output },
             api_version: format!("{major}.{minor}"),
             user_context,
-            digest_hash: api::HashAlgorithm::Unspecified as i32,
+            digest_hash: HashAlgorithm::Unspecified,
         })
     }
 }
@@ -528,21 +566,22 @@ mod tests {
         }
     }
 
+    fn md(encoding: &str, output: AlgorithmOutput) -> OperationMetadata {
+        OperationMetadata {
+            key_version: 1,
+            provider_output: ProviderOutput { encoding: encoding.into(), output },
+            api_version: "1.0".into(),
+            user_context: BTreeMap::new(),
+            digest_hash: HashAlgorithm::Unspecified,
+        }
+    }
+
     #[test]
     fn the_reference_case_in_wire_v1_is_26_bytes() {
         // docs/representing_metadata.md §6.3.
-        let md = api::OperationMetadata {
+        let md = OperationMetadata {
             key_version: 3,
-            provider_output: Some(api::ProviderOutput {
-                encoding: "raw".into(),
-                algorithm_output: Some(AlgorithmOutput::AeadOutput(api::AeadOutput {
-                    nonce: (1..=12).collect(),
-                    tag_length_bytes: 16,
-                })),
-            }),
-            api_version: "1.0".into(),
-            user_context: BTreeMap::new(),
-            ..Default::default()
+            ..md("raw", AlgorithmOutput::Aead { nonce: (1..=12).collect(), tag_length_bytes: 16 })
         };
         let w = encode(&md, MetadataEncoding::WireV1).unwrap();
         let mut want = vec![0x02, 0x01, 0x00, 0, 0, 0, 3, 0x01, 0x0B, 0x00, 0x0E, 0x0C];
@@ -600,15 +639,9 @@ mod tests {
     fn malformed_wire_v1_is_rejected() {
         let w = MetadataEncoding::WireV1;
         let ok = encode(
-            &api::OperationMetadata {
-                key_version: 1,
-                provider_output: Some(api::ProviderOutput {
-                    encoding: "".into(),
-                    algorithm_output: Some(AlgorithmOutput::NoOutput(api::NoAlgorithmOutput {})),
-                }),
-                api_version: "1.0".into(),
+            &OperationMetadata {
                 user_context: BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]),
-                ..Default::default()
+                ..md("", AlgorithmOutput::None)
             },
             w,
         )
@@ -636,18 +669,9 @@ mod tests {
 
     #[test]
     fn wire_v1_refuses_what_it_cannot_express() {
-        let mut md = api::OperationMetadata {
-            key_version: 1,
-            provider_output: Some(api::ProviderOutput {
-                encoding: "p1363".into(),
-                algorithm_output: Some(AlgorithmOutput::NoOutput(api::NoAlgorithmOutput {})),
-            }),
-            api_version: "1.0".into(),
-            user_context: BTreeMap::new(),
-            ..Default::default()
-        };
+        let mut md = md("p1363", AlgorithmOutput::None);
         assert_eq!(encode(&md, MetadataEncoding::WireV1).unwrap_err().code(), Code::InvalidArgument);
-        md.provider_output.as_mut().unwrap().encoding = "der".into();
+        md.provider_output.encoding = "der".into();
         for v in ["", "1", "1.0.0", "256.0", "01.0", "a.b"] {
             md.api_version = v.into();
             assert!(encode(&md, MetadataEncoding::WireV1).is_err(), "{v:?}");
@@ -661,17 +685,9 @@ mod tests {
     /// it as field 5, and the strict decoder accepts it there.
     #[test]
     fn digest_hash_is_protobuf_only() {
-        let mut md = api::OperationMetadata {
-            key_version: 2,
-            provider_output: Some(api::ProviderOutput {
-                encoding: "der".into(),
-                algorithm_output: Some(AlgorithmOutput::NoOutput(api::NoAlgorithmOutput {})),
-            }),
-            api_version: "1.0".into(),
-            ..Default::default()
-        };
+        let mut md = OperationMetadata { key_version: 2, ..md("der", AlgorithmOutput::None) };
         assert!(encode(&md, MetadataEncoding::WireV1).is_ok(), "UNSPECIFIED is expressible");
-        md.digest_hash = api::HashAlgorithm::Sha384 as i32;
+        md.digest_hash = HashAlgorithm::Sha384;
         assert_eq!(encode(&md, MetadataEncoding::WireV1).unwrap_err().code(), Code::InvalidArgument);
         let pb = encode(&md, MetadataEncoding::Protobuf).unwrap();
         assert_eq!(decode(MetadataEncoding::Protobuf, &pb).unwrap(), md);
@@ -679,6 +695,27 @@ mod tests {
         let mut bad = pb.clone();
         bad.extend([0x28, 0x80, 0x80, 0x80, 0x80, 0x10]); // 5: 2^32
         assert!(decode(MetadataEncoding::Protobuf, &bad).is_err());
+    }
+
+    /// A digest hash the model does not know is refused on the way in, as
+    /// every enum is (DEVIATIONS.md G7), not carried as a bare number.
+    #[test]
+    fn an_unknown_digest_hash_is_refused() {
+        let mut p = to_proto(&md("der", AlgorithmOutput::None));
+        p.digest_hash = 77;
+        let mut bytes = vec![MetadataEncoding::Protobuf as u8];
+        p.encode(&mut bytes).unwrap();
+        let e = decode(MetadataEncoding::Protobuf, &bytes).unwrap_err();
+        assert!(e.message().contains("unknown digest hash 77"), "{e}");
+    }
+
+    #[test]
+    fn a_vendor_output_is_refused() {
+        let vendor = api::ProviderOutput {
+            encoding: String::new(),
+            algorithm_output: Some(Arm::VendorOutput(api::VendorOutput::default())),
+        };
+        assert_eq!(output_from_proto(vendor).unwrap_err().code(), Code::ProviderNotFound);
     }
 
     #[test]

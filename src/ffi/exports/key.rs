@@ -9,12 +9,11 @@ use crate::ffi::context::Context;
 use crate::ffi::error::FfiError;
 use crate::ffi::guard::{guard, guard_value};
 use crate::ffi::translation::{
-    KeyExtras, fill_key_info_response, key_info_size, optional_str, required_str, scope_spec, spec_from_params,
+    DescribedTemplate, KeyExtras, fill_key_info_response, key_info_size, optional_str, required_str, scope_spec, spec_from_params,
     wants_template,
 };
 use crate::ffi::{exports::core::{clear_handle, context}, versioned};
 use crate::domain::core::KeyLifecycleState;
-use crate::proto::api;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn agc_create_key(
@@ -114,7 +113,7 @@ fn admitted(
 /// its template guarantees for the key's scope (CreateKeyResponse).
 fn extras(ctx: &Context, k: &KeyMetadata, template: bool, guarantees: bool) -> KeyExtras {
     KeyExtras {
-        template: if template { ctx.discovery.get_template(&k.template_id).ok() } else { None },
+        template: if template { ctx.described_template(&k.template_id).ok() } else { None },
         guarantees: if guarantees {
             ctx.discovery.security_guarantees(&k.template_id, &k.scope_spec.scope)
         } else {
@@ -154,7 +153,7 @@ pub unsafe extern "C" fn agc_read_key(
 /// nothing to page in process.
 struct KeyIter {
     keys: Vec<KeyMetadata>,
-    templates: BTreeMap<String, api::TemplateInfo>,
+    templates: BTreeMap<String, DescribedTemplate>,
     next: usize,
 }
 
@@ -200,7 +199,7 @@ pub unsafe extern "C" fn agc_list_keys(
         let keys = ctx.keys.list_keys(&filter)?;
         let templates = keys
             .iter()
-            .filter_map(|k| Some((k.template_id.clone(), ctx.discovery.get_template(&k.template_id).ok()?)))
+            .filter_map(|k| Some((k.template_id.clone(), ctx.described_template(&k.template_id).ok()?)))
             .collect();
         let it = Box::new(KeyIter { keys, templates, next: 0 });
         // SAFETY: out_iter is non-null (checked) and points to the caller's variable.

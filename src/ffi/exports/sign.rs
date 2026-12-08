@@ -6,7 +6,7 @@ use std::ffi::c_char;
 use super::crypto::{put, short};
 use crate::app::{CryptoOrchestrator, Encoding, PublicKeyVerifyRequest, SignInput, SignRequest, VerifyRequest};
 use crate::bindings::*;
-use crate::domain::core::{Code, Error, hash_output_len};
+use crate::domain::core::{Code, Error, HashAlgorithm, hash_output_len};
 use crate::wire::metadata::{self, MetadataEncoding};
 use crate::app::SignContext;
 use crate::ffi::error::FfiError;
@@ -14,7 +14,6 @@ use crate::ffi::exports::core::context;
 use crate::ffi::guard::{guard, guard_value};
 use crate::ffi::translation::{encoding, kv_list, optional_str, provider_requirements, required_str, slice};
 use crate::ffi::versioned;
-use crate::proto::api::HashAlgorithm;
 
 /// The caller's signature parameters. The oneof is required.
 ///
@@ -151,7 +150,7 @@ struct VerifyMetadata {
     /// The version to verify against; `None` is the latest.
     key_version: Option<u32>,
     /// The hash a digest signature was made over; `None` without metadata.
-    digest_hash: Option<i32>,
+    digest_hash: Option<HashAlgorithm>,
 }
 
 /// The signing metadata a verify request carries. `{NULL, 0}` means the
@@ -290,7 +289,7 @@ pub unsafe extern "C" fn agc_digest_verify(
                 input: SignInput::Digest {
                     // SAFETY: as above.
                     digest: unsafe { slice(r.digest, "digest") }?,
-                    hash: hash(digest_hash as u32)?,
+                    hash: digest_hash,
                 },
                 // SAFETY: as above.
                 signature: unsafe { slice(r.signature, "signature") }?,

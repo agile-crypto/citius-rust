@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
-use super::crypto_orchestrator::{CryptoOrchestrator, Direction, Resolved, Sizes, no_output, non_empty, require_output};
-use crate::domain::core::{Code, Error, Operation, ProviderRequirements, Scope, SignatureScope, hash_output_len};
+use super::crypto_orchestrator::{CryptoOrchestrator, Direction, Resolved, Sizes, no_output, non_empty};
+use crate::domain::core::{
+    Code, CryptoOperation, Error, HashAlgorithm, Operation, OperationMetadata, ProviderOutput, ProviderRequirements,
+    Scope, SignatureScope, hash_output_len,
+};
 use crate::wire::metadata::{self, MetadataEncoding};
 use crate::domain::provider::{Encoding, Requirements, SignContext};
-use crate::proto::api::{self, HashAlgorithm};
 
 const OP: &str = "CryptoOrchestrator";
 
@@ -17,12 +19,12 @@ pub enum SignInput<'a> {
 }
 
 impl SignInput<'_> {
-    fn operations(&self, verify: bool) -> (Operation, api::CryptoOperation) {
+    fn operations(&self, verify: bool) -> (Operation, CryptoOperation) {
         match (self, verify) {
-            (SignInput::Message(_), false) => (Operation::Sign, api::CryptoOperation::Sign),
-            (SignInput::Message(_), true) => (Operation::Verify, api::CryptoOperation::Verify),
-            (SignInput::Digest { .. }, false) => (Operation::DigestSign, api::CryptoOperation::DigestSign),
-            (SignInput::Digest { .. }, true) => (Operation::DigestVerify, api::CryptoOperation::DigestVerify),
+            (SignInput::Message(_), false) => (Operation::Sign, CryptoOperation::Sign),
+            (SignInput::Message(_), true) => (Operation::Verify, CryptoOperation::Verify),
+            (SignInput::Digest { .. }, false) => (Operation::DigestSign, CryptoOperation::DigestSign),
+            (SignInput::Digest { .. }, true) => (Operation::DigestVerify, CryptoOperation::DigestVerify),
         }
     }
 
@@ -67,7 +69,7 @@ pub struct SignRequest<'a> {
 
 pub struct Signed {
     pub signature: Vec<u8>,
-    pub metadata: api::OperationMetadata,
+    pub metadata: OperationMetadata,
 }
 
 /// A verify or digest-verify request (agc_verify, agc_digest_verify).
@@ -86,7 +88,7 @@ pub struct VerifyRequest<'a> {
 /// turns it into AGC_ERR_CRYPTO_SIGNATURE_INVALID as well.
 pub struct Verified {
     pub valid: bool,
-    pub metadata: api::OperationMetadata,
+    pub metadata: OperationMetadata,
 }
 
 impl CryptoOrchestrator {
@@ -161,7 +163,6 @@ impl CryptoOrchestrator {
                 signer.sign_digest(key, r.algorithm(), digest, hash, &req.context)?
             }
         };
-        require_output(&output)?;
         if signature.len() > signer.signature_len_bound(r.algorithm())? {
             return Err(Error::new(Code::ProviderContractViolation, OP, "the signature exceeds the provider's bound"));
         }
@@ -258,7 +259,7 @@ impl CryptoOrchestrator {
             SignContext::None => SignatureScope::Standard,
             SignContext::Domain(_) => SignatureScope::WithContext,
         });
-        if !template.supports_operation(&scope, api::CryptoOperation::Verify) {
+        if !template.supports_operation(&scope, CryptoOperation::Verify) {
             return Err(Error::new(
                 Code::KeyOperationNotAllowed,
                 OP,
@@ -275,7 +276,7 @@ impl CryptoOrchestrator {
         let signer = provider.as_signer().ok_or_else(|| {
             Error::new(Code::NotImplemented, OP, format!("provider {} cannot verify", provider.name()))
         })?;
-        let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+        let algorithm = template.algorithm();
         let expected = signer.public_key_encoding(algorithm)?;
         if req.encoding != expected {
             return Err(Error::new(
@@ -306,10 +307,10 @@ impl CryptoOrchestrator {
 /// A signature's metadata. Digest signing records the hash in `digest_hash`,
 /// which digest verification reads it from (Go: DigestSign); WIRE_V1 cannot
 /// carry it, so sizing fails there before any signing work (DV-15).
-fn signed_metadata(version: u32, output: api::ProviderOutput, req: &SignRequest) -> api::OperationMetadata {
+fn signed_metadata(version: u32, output: ProviderOutput, req: &SignRequest) -> OperationMetadata {
     let mut md = CryptoOrchestrator::metadata(version, output, req.user_context.clone());
     if let SignInput::Digest { hash, .. } = req.input {
-        md.digest_hash = hash as i32;
+        md.digest_hash = hash;
     }
     md
 }
@@ -413,7 +414,7 @@ mod tests {
         let (s, sizes) = sign_sized(&w, req, MetadataEncoding::Protobuf).unwrap();
         assert_eq!(sizes.artifact, s.signature.len(), "Ed25519 signatures have one length");
         assert_eq!(sizes.metadata, metadata::encode(&s.metadata, MetadataEncoding::Protobuf).unwrap().len(), "exact");
-        assert_eq!(s.metadata.provider_output.as_ref().unwrap().encoding, "raw");
+        assert_eq!(s.metadata.provider_output.encoding, "raw");
 
         let v = w.crypto.verify(verify("k", SignInput::Message(b"hello"), &s, SignContext::None)).unwrap();
         assert!(v.valid);
@@ -501,8 +502,8 @@ mod tests {
         assert_eq!(code(wire), Code::InvalidArgument, "WIRE_V1 is refused before any signing work");
         let (s, sizes) = sign_sized(&w, sign("pre", input, SignContext::None), MetadataEncoding::Protobuf).unwrap();
         assert!(s.signature.len() <= sizes.artifact);
-        assert_eq!(s.metadata.provider_output.as_ref().unwrap().encoding, "der");
-        assert_eq!(s.metadata.digest_hash, HashAlgorithm::Sha384 as i32, "the hash is recorded");
+        assert_eq!(s.metadata.provider_output.encoding, "der");
+        assert_eq!(s.metadata.digest_hash, HashAlgorithm::Sha384, "the hash is recorded");
         assert!(w.crypto.verify(verify("pre", input, &s, SignContext::None)).unwrap().valid);
         // The same bytes declared as another hash do not verify: the hash is bound.
         let as512 = SignInput::Digest { digest: &digest, hash: HashAlgorithm::Sha512 };
@@ -511,7 +512,6 @@ mod tests {
         let short = SignInput::Digest { digest: &digest[..32], hash: HashAlgorithm::Sha384 };
         assert_eq!(code(w.crypto.sign(sign("pre", short, SignContext::None))), Code::InvalidArgument);
         let sha1 = [0u8; 20];
-        #[allow(deprecated)]
         let weak = SignInput::Digest { digest: &sha1, hash: HashAlgorithm::Sha1 };
         let weak = sign_sized(&w, sign("pre", weak, SignContext::None), MetadataEncoding::WireV1);
         assert_eq!(code(weak), Code::InvalidArgument);

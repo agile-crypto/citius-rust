@@ -2,8 +2,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::domain::core::{Code, Error, ProviderState, ScopeKind, ScopeSpecification, new_id};
-use crate::proto::api::HashAlgorithm;
+use crate::domain::core::{Code, Error, HashAlgorithm, ProviderState, ScopeKind, ScopeSpecification, new_id};
 use crate::domain::core::KeyLifecycleState as State;
 use crate::secret::SecretBytes;
 

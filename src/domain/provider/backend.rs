@@ -1,6 +1,5 @@
 use super::{Cipher, GeneratedKey, Signer, Transfer};
-use crate::domain::core::Error;
-use crate::proto::api;
+use crate::domain::core::{Algorithm, CryptoOperation, Error, ImplementationProperties, ProviderType};
 
 /// A kind of operation a provider can perform. A template's operations need
 /// the matching capabilities; startup validation checks that every provider
@@ -19,8 +18,8 @@ impl Capability {
     /// The capabilities a provider needs to perform `op` on a key; none for
     /// key management, which the core does itself. Dual-function operations
     /// need both of theirs.
-    pub fn needed_for(op: api::CryptoOperation) -> &'static [Capability] {
-        use api::CryptoOperation as O;
+    pub fn needed_for(op: CryptoOperation) -> &'static [Capability] {
+        use CryptoOperation as O;
         use Capability as C;
         match op {
             O::Sign | O::Verify | O::DigestSign | O::DigestVerify => &[C::Sign],
@@ -57,8 +56,8 @@ impl Capability {
 pub struct ProviderDescription {
     pub name: &'static str,
     pub description: &'static str,
-    pub provider_type: api::ProviderType,
-    pub default_implementation: api::ImplementationProperties,
+    pub provider_type: ProviderType,
+    pub default_implementation: ImplementationProperties,
 }
 
 /// The contract every crypto provider implements (Go: `provider.Backend`).
@@ -83,7 +82,7 @@ pub trait Backend: Send + Sync {
 
     /// What the provider can substantiate about itself. It must not claim
     /// certifications or properties a real audit would contradict.
-    fn implementation(&self) -> api::ImplementationProperties;
+    fn implementation(&self) -> ImplementationProperties;
 
     /// The provider this backend is an instance of, if it describes it (Go:
     /// an optional `Describer`). Without one, the discovery API reports the
@@ -93,13 +92,13 @@ pub trait Backend: Send + Sync {
     }
 
     /// New key material for the algorithm a template describes.
-    fn generate_key(&self, algorithm: &api::AlgorithmDetails) -> Result<GeneratedKey, Error>;
+    fn generate_key(&self, algorithm: &Algorithm) -> Result<GeneratedKey, Error>;
 
     /// How material for `algorithm` can leave and enter this provider (Go:
     /// `TransferDescriber`). Use `transfer_of`, which applies the FIPS rules.
     /// A stateless software provider emits and accepts its stored payload;
     /// an HSM's non-extractable keys emit nothing.
-    fn transfer(&self, algorithm: &api::AlgorithmDetails) -> Transfer;
+    fn transfer(&self, algorithm: &Algorithm) -> Transfer;
 
     /// The encrypt/decrypt capability, if the provider has it (Go: a type
     /// assertion on `provider.Cipher`).

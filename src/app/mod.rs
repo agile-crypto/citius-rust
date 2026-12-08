@@ -25,3 +25,4 @@ pub use startup::*;
 // domains themselves (tests/architecture.rs).
 pub use crate::domain::policy::Policy;
 pub use crate::domain::provider::{EncryptParams, Encoding, SignContext};
+pub use crate::domain::template::{SecurityGuarantees, Template};

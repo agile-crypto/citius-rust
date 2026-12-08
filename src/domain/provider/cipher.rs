@@ -1,8 +1,7 @@
 use crate::secret::SecretVec;
 
 use super::StoredKey;
-use crate::domain::core::Error;
-use crate::proto::api;
+use crate::domain::core::{Algorithm, Error, ProviderOutput};
 
 /// Operation-time parameters of an encryption (the C API's
 /// `agc_encrypt_params` oneof, for the arms providers implement).
@@ -20,14 +19,14 @@ pub enum EncryptParams {
 /// provider work or randomness (agc_crypto_types.h, SIZE QUERIES).
 pub trait Cipher: Send + Sync {
     /// The ciphertext length for a plaintext of `plaintext_len` bytes.
-    fn ciphertext_len(&self, algorithm: &api::AlgorithmDetails, plaintext_len: usize) -> Result<usize, Error>;
+    fn ciphertext_len(&self, algorithm: &Algorithm, plaintext_len: usize) -> Result<usize, Error>;
 
     /// The largest plaintext a ciphertext of `ciphertext_len` bytes can hold.
-    fn plaintext_len_bound(&self, algorithm: &api::AlgorithmDetails, ciphertext_len: usize) -> Result<usize, Error>;
+    fn plaintext_len_bound(&self, algorithm: &Algorithm, ciphertext_len: usize) -> Result<usize, Error>;
 
     /// The output an encryption produces, its system parameters zeroed: the
     /// shape (kind and lengths) of the metadata, for sizing it.
-    fn output_shape(&self, algorithm: &api::AlgorithmDetails) -> Result<api::ProviderOutput, Error>;
+    fn output_shape(&self, algorithm: &Algorithm) -> Result<ProviderOutput, Error>;
 
     /// Encrypts into `ciphertext`, which holds at least `ciphertext_len`
     /// bytes, generating the system parameters (nonce, IV) it returns in the
@@ -36,11 +35,11 @@ pub trait Cipher: Send + Sync {
     fn encrypt_into(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         plaintext: &[u8],
         params: &EncryptParams,
         ciphertext: &mut [u8],
-    ) -> Result<(usize, api::ProviderOutput), Error>;
+    ) -> Result<(usize, ProviderOutput), Error>;
 
     /// Decrypts into `plaintext`, which holds at least `plaintext_len_bound`
     /// bytes, with the system parameters the encryption returned. Returns
@@ -52,9 +51,9 @@ pub trait Cipher: Send + Sync {
     fn decrypt_into(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         ciphertext: &[u8],
-        output: &api::ProviderOutput,
+        output: &ProviderOutput,
         params: &EncryptParams,
         plaintext: &mut [u8],
     ) -> Result<usize, Error>;
@@ -64,10 +63,10 @@ pub trait Cipher: Send + Sync {
     fn encrypt(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         plaintext: &[u8],
         params: &EncryptParams,
-    ) -> Result<(Vec<u8>, api::ProviderOutput), Error> {
+    ) -> Result<(Vec<u8>, ProviderOutput), Error> {
         let mut ciphertext = vec![0; self.ciphertext_len(algorithm, plaintext.len())?];
         let (n, output) = self.encrypt_into(key, algorithm, plaintext, params, &mut ciphertext)?;
         ciphertext.truncate(n);
@@ -79,9 +78,9 @@ pub trait Cipher: Send + Sync {
     fn decrypt(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         ciphertext: &[u8],
-        output: &api::ProviderOutput,
+        output: &ProviderOutput,
         params: &EncryptParams,
     ) -> Result<SecretVec, Error> {
         let mut plaintext = SecretVec::from(vec![0; self.plaintext_len_bound(algorithm, ciphertext.len())?]);

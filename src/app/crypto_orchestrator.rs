@@ -4,13 +4,14 @@ use std::sync::Arc;
 use crate::secret::SecretVec;
 
 use super::key_orchestrator::not_found;
-use crate::domain::core::{Code, Error, Operation, Scope};
+use crate::domain::core::{
+    Algorithm, Code, CryptoOperation, Error, HashAlgorithm, Operation, OperationMetadata, ProviderOutput, Scope,
+};
 use crate::wire::metadata::{self, MetadataEncoding};
 use crate::domain::key::{Key, KeyRepository, Version};
 use crate::domain::policy::Evaluator;
 use crate::domain::provider::{Backend, Cipher, EncryptParams, ProviderRegistry, Signer, StoredKey};
 use crate::domain::template::{Template, TemplateRegistry};
-use crate::proto::api::{self, provider_output::AlgorithmOutput};
 
 /// The API version stamped into every metadata (agc_abi.h
 /// AGC_API_VERSION_STRING; checked equal by the FFI layer's tests).
@@ -40,7 +41,7 @@ pub struct EncryptRequest<'a> {
 #[cfg_attr(not(test), allow(dead_code, reason = "for Rust callers; the C API writes into its regions (*_admitting)"))]
 pub struct Encrypted {
     pub ciphertext: Vec<u8>,
-    pub metadata: api::OperationMetadata,
+    pub metadata: OperationMetadata,
 }
 
 /// A decryption request (the inputs of agc_decrypt).
@@ -48,7 +49,7 @@ pub struct DecryptRequest<'a> {
     pub key_name: &'a str,
     pub ciphertext: &'a [u8],
     /// The metadata the encryption returned, decoded.
-    pub metadata: api::OperationMetadata,
+    pub metadata: OperationMetadata,
     pub params: EncryptParams,
     pub user_context: BTreeMap<String, String>,
 }
@@ -56,14 +57,14 @@ pub struct DecryptRequest<'a> {
 #[cfg_attr(not(test), allow(dead_code, reason = "for Rust callers; the C API writes into its regions (*_admitting)"))]
 pub struct Decrypted {
     pub plaintext: SecretVec,
-    pub metadata: api::OperationMetadata,
+    pub metadata: OperationMetadata,
 }
 
 /// What an operation wrote into the caller's region (`*_admitting`): its
 /// length, and the metadata to return with it.
 pub struct Written {
     pub len: usize,
-    pub metadata: api::OperationMetadata,
+    pub metadata: OperationMetadata,
 }
 
 /// What an operation will write (agc_crypto.h, SIZE QUERIES): its artifact
@@ -92,8 +93,8 @@ impl Resolved<'_> {
         &self.key.versions()[self.at]
     }
 
-    pub(super) fn algorithm(&self) -> &api::AlgorithmDetails {
-        self.template.info().algorithm.as_ref().expect("templates always have an algorithm")
+    pub(super) fn algorithm(&self) -> &Algorithm {
+        self.template.algorithm()
     }
 
     /// The version's material, read in place from its locked pages.
@@ -149,7 +150,7 @@ impl CryptoOrchestrator {
         version: Option<u32>,
         direction: Direction,
         op: Operation,
-        declared: api::CryptoOperation,
+        declared: CryptoOperation,
         then: impl FnOnce(Resolved<'_>) -> Result<R, E>,
     ) -> Result<R, E> {
         const OP: &str = "CryptoOrchestrator";
@@ -170,7 +171,7 @@ impl CryptoOrchestrator {
         version: Option<u32>,
         direction: Direction,
         op: Operation,
-        declared: api::CryptoOperation,
+        declared: CryptoOperation,
     ) -> Result<Resolved<'a>, Error> {
         const OP: &str = "CryptoOrchestrator";
         match direction {
@@ -206,13 +207,13 @@ impl CryptoOrchestrator {
 
     /// The metadata of an operation. `digest_hash` is set by digest signing
     /// only (`with_digest_hash`); UNSPECIFIED otherwise.
-    pub(super) fn metadata(version: u32, output: api::ProviderOutput, user_context: BTreeMap<String, String>) -> api::OperationMetadata {
-        api::OperationMetadata {
+    pub(super) fn metadata(version: u32, output: ProviderOutput, user_context: BTreeMap<String, String>) -> OperationMetadata {
+        OperationMetadata {
             key_version: version,
-            provider_output: Some(output),
+            provider_output: output,
             api_version: API_VERSION.into(),
             user_context,
-            digest_hash: api::HashAlgorithm::Unspecified as i32,
+            digest_hash: HashAlgorithm::Unspecified,
         }
     }
 
@@ -269,7 +270,7 @@ impl CryptoOrchestrator {
         then: impl FnOnce(Resolved<'_>, EncryptRequest) -> Result<R, E>,
     ) -> Result<R, E> {
         non_empty(req.plaintext, "plaintext")?;
-        let (op, declared) = (Operation::Encrypt, api::CryptoOperation::Encrypt);
+        let (op, declared) = (Operation::Encrypt, CryptoOperation::Encrypt);
         self.with_resolved(req.key_name, None, Direction::Originating, op, declared, |r| {
             r.version().scope_spec().scope.check_encryption(matches!(req.params, EncryptParams::Aead { .. }))?;
             then(r, req)
@@ -278,7 +279,6 @@ impl CryptoOrchestrator {
 
     fn encrypt_resolved(r: &Resolved<'_>, req: EncryptRequest, out: &mut [u8]) -> Result<Written, Error> {
         let (len, output) = r.cipher()?.encrypt_into(r.material()?, r.algorithm(), req.plaintext, &req.params, out)?;
-        require_output(&output)?;
         Ok(Written { len, metadata: Self::metadata(r.version().number(), output, req.user_context) })
     }
 
@@ -293,7 +293,7 @@ impl CryptoOrchestrator {
             let e = Error::new(Code::InvalidArgument, "CryptoOrchestrator", "the metadata names no key version");
             return Err(e.into());
         }
-        let (op, declared) = (Operation::Decrypt, api::CryptoOperation::Decrypt);
+        let (op, declared) = (Operation::Decrypt, CryptoOperation::Decrypt);
         let version = Some(req.metadata.key_version);
         self.with_resolved(req.key_name, version, Direction::Receiving, op, declared, |r| {
             r.version().scope_spec().scope.check_encryption(matches!(req.params, EncryptParams::Aead { .. }))?;
@@ -317,7 +317,7 @@ impl CryptoOrchestrator {
         for v in key.versions() {
             let Some(template) = self.templates.get(v.template_id()) else { continue };
             let Some(provider) = self.providers.get(v.provider()) else { continue };
-            let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+            let algorithm = template.algorithm();
             let shape = match v.scope_spec().scope {
                 Scope::Signature(_) => provider.as_signer().map(|s| s.output_shape(algorithm)),
                 Scope::Aead(_) | Scope::SymmetricCipher(_) => provider.as_cipher().map(|c| c.output_shape(algorithm)),
@@ -382,11 +382,7 @@ impl CryptoOrchestrator {
     }
 
     fn decrypt_resolved(r: &Resolved, req: DecryptRequest, out: &mut [u8]) -> Result<Written, Error> {
-        let output = req
-            .metadata
-            .provider_output
-            .as_ref()
-            .ok_or_else(|| Error::new(Code::InvalidArgument, "CryptoOrchestrator", "the metadata has no provider output"))?;
+        let output = &req.metadata.provider_output;
         let len = r.cipher()?.decrypt_into(r.material()?, r.algorithm(), req.ciphertext, output, &req.params, out)?;
         Ok(Written { len, metadata: Self::metadata(r.version().number(), no_output(), req.user_context) })
     }
@@ -400,16 +396,8 @@ pub(super) fn non_empty(b: &[u8], what: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn no_output() -> api::ProviderOutput {
-    api::ProviderOutput { encoding: String::new(), algorithm_output: Some(AlgorithmOutput::NoOutput(api::NoAlgorithmOutput {})) }
-}
-
-/// A provider must always set an output kind (Go: requireProviderOutput).
-pub(super) fn require_output(o: &api::ProviderOutput) -> Result<(), Error> {
-    if o.algorithm_output.is_none() {
-        return Err(Error::new(Code::ProviderContractViolation, "CryptoOrchestrator", "the provider returned no output kind"));
-    }
-    Ok(())
+pub(super) fn no_output() -> ProviderOutput {
+    ProviderOutput::none()
 }
 
 #[cfg(test)]
@@ -609,7 +597,7 @@ pub(super) mod tests {
     fn resolving_borrows_the_stored_key() {
         let w = world();
         create(&w, "k", AEAD);
-        let (op, declared) = (Operation::Encrypt, api::CryptoOperation::Encrypt);
+        let (op, declared) = (Operation::Encrypt, CryptoOperation::Encrypt);
         let stored = w.repo.get_by_name("k").unwrap().unwrap();
         w.crypto
             .with_resolved("k", None, Direction::Originating, op, declared, |r| {

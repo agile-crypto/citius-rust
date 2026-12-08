@@ -6,7 +6,7 @@ use crate::ffi::error::FfiError;
 use crate::ffi::guard::guard;
 use crate::ffi::translation::{Packer, check_representable, encoding, md_from_c, md_to_c, pack_exact, slice};
 use crate::ffi::versioned;
-use crate::proto::api;
+use crate::domain::core::OperationMetadata;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn agc_metadata_encode(
@@ -48,7 +48,7 @@ fn write_out(out: agc_buf, bytes: &[u8]) -> Result<(), FfiError> {
 /// # Safety
 /// `out` is NULL or the caller's struct with struct_size accessible bytes.
 unsafe fn decode_into(
-    md: Result<api::OperationMetadata, FfiError>,
+    md: Result<OperationMetadata, FfiError>,
     out: *mut agc_decode_metadata_result,
 ) -> Result<(), FfiError> {
     // SAFETY: forwarded from this function's contract.

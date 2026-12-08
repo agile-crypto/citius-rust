@@ -23,14 +23,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use prost::Message;
 use zeroize::Zeroizing;
 
 use super::key_index::{KeyIndex, Loading};
-use crate::domain::core::{Code, Error, KeyLifecycleState, ScopeSpecification};
+use crate::domain::core::{Code, Error, KeyLifecycleState};
 use crate::domain::key::*;
-use crate::proto::api;
 use crate::secret::{AllocError, Locking, SecretBytes, extend_secret};
+use crate::wire::scope;
 
 const FORMAT_V1: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -292,7 +291,7 @@ fn encode(k: &Key) -> Zeroizing<Vec<u8>> {
         w.u32(v.number());
         w.str(v.template_id());
         w.str(v.provider());
-        w.bytes(&v.scope_spec().to_proto().encode_to_vec());
+        w.bytes(&scope::encode(v.scope_spec()));
         w.bytes(v.material());
         let p = v.provenance();
         w.push(u8::from(p.extractable));
@@ -333,8 +332,7 @@ fn decode(b: &[u8], locking: Locking) -> Result<Key, Error> {
         let number = r.u32()?;
         let template_id = r.str()?;
         let provider = r.str()?;
-        let scope = api::ScopeSpecification::decode(r.bytes()?).map_err(|_| malformed())?;
-        let scope_spec = ScopeSpecification::from_proto(&scope).map_err(|_| malformed())?;
+        let scope_spec = scope::decode(r.bytes()?).map_err(|_| malformed())?;
         let material = Zeroizing::new(r.bytes()?.to_vec());
         let extractable = r.bool()?;
         let approved_lineage = r.bool()?;
@@ -448,6 +446,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::core::ScopeSpecification;
     use crate::domain::core::{AeadScope, Scope};
     use crate::domain::key::testing::{key, version};
 

@@ -1,9 +1,7 @@
-use crate::proto::api::HashAlgorithm;
+use super::vocabulary::HashAlgorithm;
 
 /// The digest length of a fixed-output hash; `None` for XOFs and for hashes
 /// without a fixed length here.
-// SHA-1 and MD5 are deprecated in the API but still have a defined length.
-#[allow(deprecated)]
 pub fn hash_output_len(h: HashAlgorithm) -> Option<usize> {
     use HashAlgorithm as H;
     Some(match h {

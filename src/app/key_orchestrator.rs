@@ -79,7 +79,7 @@ impl KeyOrchestrator {
         self.policy.check_template_security(&spec.policy, &security_info(template, &spec.scope_spec))?;
 
         let provider = self.providers.select(&custody(template.id()))?;
-        let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+        let algorithm = template.algorithm();
         let material = provider.generate_key(algorithm)?.to_bytes();
         let provenance = Provenance {
             extractable: transfer_of(provider.as_ref(), algorithm).releases_material(),
@@ -126,7 +126,7 @@ impl KeyOrchestrator {
         let plan = self.plan_transform(spec)?;
         let TransformPlan { mut key, template_id, provider, scope_spec, retained } = plan;
         let template = self.templates.get(&template_id).expect("planned with this template");
-        let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+        let algorithm = template.algorithm();
         let current = key.current().clone();
         let (material, provenance) = match retained {
             Some(provenance) => (zeroize::Zeroizing::new(current.material().to_vec()), provenance),
@@ -206,13 +206,13 @@ impl KeyOrchestrator {
         self.policy.validate_operation(k.policy(), Operation::CreateKey, Some(template.id()))?;
         self.policy.check_template_security(k.policy(), &security_info(template, &scope_spec))?;
         let provider = self.providers.select(&custody(template.id()))?;
-        let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+        let algorithm = template.algorithm();
 
         let retained = if spec.retain {
             let source = self.templates.get(current.template_id()).ok_or_else(|| {
                 Error::new(Code::TemplateNotFound, OP, format!("the key's template {} is gone", current.template_id()))
             })?;
-            if template_material_profile(source.info())? != template_material_profile(template.info())? {
+            if template_material_profile(source)? != template_material_profile(template)? {
                 return Err(Error::new(
                     Code::IncompatibleParameters,
                     OP,

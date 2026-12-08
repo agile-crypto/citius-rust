@@ -6,6 +6,7 @@ use crate::adapters::storage::{
     FileKeyRepository, InMemoryKeyRepository, InMemoryPolicyRepository, InMemoryTemplateRegistry, WrappingKey,
 };
 use crate::domain::core::{Code, Error};
+use crate::domain::template::Template;
 use crate::domain::key::KeyRepository;
 use crate::secret::{Locking, SecretBytes};
 use crate::app::{CryptoOrchestrator, Discovery, KeyOrchestrator, PolicyAdmin, validate_providers};
@@ -13,7 +14,7 @@ use crate::domain::policy::Enforcer;
 use crate::domain::provider::{Backend, ProviderRegistry};
 use crate::bindings::*;
 use crate::ffi::error::FfiError;
-use crate::ffi::translation::optional_str;
+use crate::ffi::translation::{DescribedTemplate, optional_str};
 
 /// What an `agc_ctx*` really points to (see `agc_ctx_open`).
 ///
@@ -35,6 +36,9 @@ pub struct Context {
     /// The file key store, if any, for agc_ctx_reinit_after_fork to release
     /// the directory lock this context holds.
     file_store: Option<Arc<FileKeyRepository>>,
+    /// The template catalog, for what agc_template_info reports beyond the
+    /// model's templates (`describe`).
+    catalog: Arc<InMemoryTemplateRegistry>,
 }
 
 /// The owned part of `agc_ctx_config` that a context depends on (the C
@@ -126,6 +130,21 @@ impl Context {
         }
     }
 
+    /// `t` with its catalog entry, for agc_template_info. Every template a
+    /// context serves comes from its catalog, so a missing entry is a bug.
+    pub fn describe(&self, t: Template) -> Result<DescribedTemplate, FfiError> {
+        let entry = self.catalog.entries().get(t.id()).cloned().ok_or_else(|| {
+            let msg = format!("template {} has no catalog entry", t.id());
+            FfiError::Domain(Error::new(Code::Internal, "Context::describe", msg))
+        })?;
+        Ok(DescribedTemplate { template: t, entry })
+    }
+
+    /// The template `id` with its catalog entry (agc_get_template).
+    pub fn described_template(&self, id: &str) -> Result<DescribedTemplate, FfiError> {
+        self.describe(self.discovery.get_template(id)?)
+    }
+
     /// Builds a context from a configuration: the composition root, like
     /// `WireFactorySet` in the Go server, run once per context.
     pub fn open(config: Config) -> Result<Context, FfiError> {
@@ -173,7 +192,8 @@ impl Context {
                 .with_locking(locking),
             crypto: CryptoOrchestrator::new(keys.clone(), templates.clone(), providers.clone(), policy.clone()),
             discovery: Discovery::new(templates.clone(), providers),
-            policies: PolicyAdmin::new(policy, keys, templates),
+            policies: PolicyAdmin::new(policy, keys, templates.clone()),
+            catalog: templates,
         })
     }
 }

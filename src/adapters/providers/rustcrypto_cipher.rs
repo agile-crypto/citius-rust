@@ -14,9 +14,8 @@ use cipher::{BlockModeDecrypt, BlockModeEncrypt, InOutBuf, InnerIvInit, KeyIvIni
 use zeroize::Zeroizing;
 
 use super::RustCrypto;
-use crate::domain::core::{Code, Error};
+use crate::domain::core::{Algorithm, AlgorithmOutput, Code, Error, PaddingScheme, ProviderOutput};
 use crate::domain::provider::{Cipher, EncryptParams, StoredKey};
-use crate::proto::api::{self, algorithm_details::Algorithm, provider_output::AlgorithmOutput};
 
 const OP: &str = "rustcrypto cipher";
 const TAG_LEN: usize = 16;
@@ -38,25 +37,30 @@ enum Mode {
     Ctr { key_bytes: usize, nonce_bytes: usize },
 }
 
-fn mode(algorithm: &api::AlgorithmDetails) -> Result<Mode, Error> {
+fn mode(algorithm: &Algorithm) -> Result<Mode, Error> {
     let aes = |bits: u32| match bits {
         128 | 192 | 256 => Ok(bits as usize / 8),
         b => Err(err(Code::InvalidArgument, format!("AES key size {b} is not 128, 192 or 256"))),
     };
-    match algorithm.algorithm.as_ref() {
-        Some(Algorithm::AesGcm(p)) => {
-            if p.iv_size_bits != 96 || p.tag_size_bits != 128 {
+    match *algorithm {
+        Algorithm::AesGcm { key_bits, iv_bits, tag_bits } => {
+            if iv_bits != 96 || tag_bits != 128 {
                 return Err(err(Code::NotImplemented, "only AES-GCM with a 96-bit nonce and a 128-bit tag"));
             }
-            Ok(Mode::Gcm { key_bytes: aes(p.key_size_bits)? })
+            Ok(Mode::Gcm { key_bytes: aes(key_bits)? })
         }
-        Some(Algorithm::Chacha20Poly1305(p)) => Ok(Mode::ChaCha { extended: p.extended_nonce }),
-        Some(Algorithm::AesCbc(p)) => Ok(Mode::Cbc { key_bytes: aes(p.key_size_bits)? }),
-        Some(Algorithm::AesCtr(p)) => {
-            if p.nonce_size_bits % 8 != 0 || p.nonce_size_bits > 128 {
-                return Err(err(Code::NotImplemented, format!("AES-CTR nonce of {} bits", p.nonce_size_bits)));
+        Algorithm::ChaCha20Poly1305 { extended_nonce, .. } => Ok(Mode::ChaCha { extended: extended_nonce }),
+        Algorithm::AesCbc { key_bits, padding, .. } => {
+            if padding != PaddingScheme::Pkcs7 {
+                return Err(err(Code::NotImplemented, format!("AES-CBC padding {padding:?}: only PKCS#7")));
             }
-            Ok(Mode::Ctr { key_bytes: aes(p.key_size_bits)?, nonce_bytes: p.nonce_size_bits as usize / 8 })
+            Ok(Mode::Cbc { key_bytes: aes(key_bits)? })
+        }
+        Algorithm::AesCtr { key_bits, nonce_bits, .. } => {
+            if nonce_bits % 8 != 0 || nonce_bits > 128 {
+                return Err(err(Code::NotImplemented, format!("AES-CTR nonce of {nonce_bits} bits")));
+            }
+            Ok(Mode::Ctr { key_bytes: aes(key_bits)?, nonce_bytes: nonce_bits as usize / 8 })
         }
         _ => Err(err(Code::NotImplemented, "algorithm not supported for encryption by the rustcrypto provider")),
     }
@@ -71,18 +75,12 @@ fn raw_key<'a>(key: StoredKey<'a>, len: usize) -> Result<&'a [u8], Error> {
     Ok(key.private)
 }
 
-fn aead_output(nonce: Vec<u8>) -> api::ProviderOutput {
-    api::ProviderOutput {
-        encoding: "raw".into(),
-        algorithm_output: Some(AlgorithmOutput::AeadOutput(api::AeadOutput { nonce, tag_length_bytes: TAG_LEN as u32 })),
-    }
+fn aead_output(nonce: Vec<u8>) -> ProviderOutput {
+    ProviderOutput { encoding: "raw".into(), output: AlgorithmOutput::Aead { nonce, tag_length_bytes: TAG_LEN as u32 } }
 }
 
-fn block_output(iv: Vec<u8>) -> api::ProviderOutput {
-    api::ProviderOutput {
-        encoding: "raw".into(),
-        algorithm_output: Some(AlgorithmOutput::BlockCipherOutput(api::BlockCipherOutput { iv })),
-    }
+fn block_output(iv: Vec<u8>) -> ProviderOutput {
+    ProviderOutput { encoding: "raw".into(), output: AlgorithmOutput::BlockCipher { iv } }
 }
 
 fn aad(params: &EncryptParams, aead: bool) -> Result<&[u8], Error> {
@@ -141,7 +139,7 @@ fn aead_open<C: KeyInit + AeadInOut>(
 }
 
 impl Cipher for RustCrypto {
-    fn ciphertext_len(&self, algorithm: &api::AlgorithmDetails, n: usize) -> Result<usize, Error> {
+    fn ciphertext_len(&self, algorithm: &Algorithm, n: usize) -> Result<usize, Error> {
         Ok(match mode(algorithm)? {
             Mode::Gcm { .. } | Mode::ChaCha { .. } => n + TAG_LEN,
             // PKCS#7 always adds 1..=16 bytes.
@@ -150,7 +148,7 @@ impl Cipher for RustCrypto {
         })
     }
 
-    fn plaintext_len_bound(&self, algorithm: &api::AlgorithmDetails, n: usize) -> Result<usize, Error> {
+    fn plaintext_len_bound(&self, algorithm: &Algorithm, n: usize) -> Result<usize, Error> {
         Ok(match mode(algorithm)? {
             Mode::Gcm { .. } | Mode::ChaCha { .. } => n.saturating_sub(TAG_LEN),
             Mode::Cbc { .. } => n.saturating_sub(1),
@@ -158,7 +156,7 @@ impl Cipher for RustCrypto {
         })
     }
 
-    fn output_shape(&self, algorithm: &api::AlgorithmDetails) -> Result<api::ProviderOutput, Error> {
+    fn output_shape(&self, algorithm: &Algorithm) -> Result<ProviderOutput, Error> {
         Ok(match mode(algorithm)? {
             Mode::Gcm { .. } | Mode::ChaCha { extended: false } => aead_output(vec![0; 12]),
             Mode::ChaCha { extended: true } => aead_output(vec![0; 24]),
@@ -169,11 +167,11 @@ impl Cipher for RustCrypto {
     fn encrypt_into(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         pt: &[u8],
         params: &EncryptParams,
         out: &mut [u8],
-    ) -> Result<(usize, api::ProviderOutput), Error> {
+    ) -> Result<(usize, ProviderOutput), Error> {
         match mode(algorithm)? {
             Mode::Gcm { key_bytes } => {
                 let (k, aad) = (raw_key(key, key_bytes)?, aad(params, true)?);
@@ -226,13 +224,13 @@ impl Cipher for RustCrypto {
     fn decrypt_into(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         ct: &[u8],
-        output: &api::ProviderOutput,
+        output: &ProviderOutput,
         params: &EncryptParams,
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        let arm = output.algorithm_output.as_ref();
+        let arm = &output.output;
         match mode(algorithm)? {
             Mode::Gcm { key_bytes } => {
                 let (k, aad) = (raw_key(key, key_bytes)?, aad(params, true)?);
@@ -274,17 +272,17 @@ impl Cipher for RustCrypto {
     }
 }
 
-fn aead_nonce(arm: Option<&AlgorithmOutput>) -> Result<&[u8], Error> {
+fn aead_nonce(arm: &AlgorithmOutput) -> Result<&[u8], Error> {
     match arm {
-        Some(AlgorithmOutput::AeadOutput(o)) if o.tag_length_bytes as usize == TAG_LEN => Ok(&o.nonce),
-        Some(AlgorithmOutput::AeadOutput(_)) => Err(err(Code::InvalidArgument, "the metadata's tag length does not match")),
+        AlgorithmOutput::Aead { nonce, tag_length_bytes } if *tag_length_bytes as usize == TAG_LEN => Ok(nonce),
+        AlgorithmOutput::Aead { .. } => Err(err(Code::InvalidArgument, "the metadata's tag length does not match")),
         _ => Err(err(Code::InvalidArgument, "the metadata does not carry AEAD output")),
     }
 }
 
-fn block_iv(arm: Option<&AlgorithmOutput>) -> Result<&[u8], Error> {
+fn block_iv(arm: &AlgorithmOutput) -> Result<&[u8], Error> {
     match arm {
-        Some(AlgorithmOutput::BlockCipherOutput(o)) if o.iv.len() == BLOCK => Ok(&o.iv),
+        AlgorithmOutput::BlockCipher { iv } if iv.len() == BLOCK => Ok(iv),
         _ => Err(err(Code::InvalidArgument, "the metadata does not carry a 16-byte IV")),
     }
 }
@@ -385,11 +383,11 @@ mod tests {
 
     use super::*;
     use crate::domain::provider::Backend;
-    use crate::domain::template::parse_catalog;
+    use crate::adapters::storage::InMemoryTemplateRegistry;
+    use crate::domain::template::TemplateRegistry;
 
-    fn algorithm(id: &str) -> api::AlgorithmDetails {
-        let catalog = parse_catalog(include_str!("../../../catalog/standard_algorithms.json")).unwrap();
-        catalog.into_iter().find(|t| t.id() == id).unwrap().info().algorithm.clone().unwrap()
+    fn algorithm(id: &str) -> Algorithm {
+        InMemoryTemplateRegistry::standard().get(id).unwrap().algorithm().clone()
     }
 
     fn key(id: &str) -> GeneratedKey {
@@ -416,8 +414,8 @@ mod tests {
                 assert!(RustCrypto.plaintext_len_bound(&alg, ct.len()).unwrap() >= n, "{id} {n}");
                 let shape = RustCrypto.output_shape(&alg).unwrap();
                 assert_eq!(
-                    std::mem::discriminant(out.algorithm_output.as_ref().unwrap()),
-                    std::mem::discriminant(shape.algorithm_output.as_ref().unwrap()),
+                    std::mem::discriminant(&out.output),
+                    std::mem::discriminant(&shape.output),
                     "{id}: the shape has the real output's kind"
                 );
                 assert_eq!(*RustCrypto.decrypt(k.as_stored(), &alg, &ct, &out, &p).unwrap(), pt, "{id} {n}");
@@ -463,7 +461,7 @@ mod tests {
         id: &str,
         k: &GeneratedKey,
         ct: &[u8],
-        out: &api::ProviderOutput,
+        out: &ProviderOutput,
         p: &EncryptParams,
     ) -> (Result<usize, Error>, Vec<u8>) {
         let alg = algorithm(id);
@@ -555,12 +553,12 @@ mod tests {
         let alg = algorithm("aes-128-ctr");
         let k = key("aes-128-ctr");
         let (ct, out) = RustCrypto.encrypt(k.as_stored(), &alg, &[0u8; 32], &EncryptParams::None).unwrap();
-        let Some(AlgorithmOutput::BlockCipherOutput(o)) = out.algorithm_output else { panic!() };
-        assert_eq!(&o.iv[12..], &[0, 0, 0, 0], "a 96-bit nonce and a zero counter");
+        let AlgorithmOutput::BlockCipher { iv } = out.output else { panic!() };
+        assert_eq!(&iv[12..], &[0, 0, 0, 0], "a 96-bit nonce and a zero counter");
         use aes::cipher::{BlockCipherEncrypt, KeyInit as _};
         let aes = aes::Aes128::new_from_slice(&k.private).unwrap();
         for (i, chunk) in ct.chunks(16).enumerate() {
-            let mut block = aes::Block::try_from(&o.iv[..]).unwrap();
+            let mut block = aes::Block::try_from(&iv[..]).unwrap();
             block[15] += i as u8;
             aes.encrypt_block(&mut block);
             assert_eq!(chunk, &block[..], "block {i}");

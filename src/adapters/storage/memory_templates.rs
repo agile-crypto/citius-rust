@@ -2,29 +2,40 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+use super::catalog::{self, Entries};
 use crate::domain::core::{Code, Error};
 use crate::domain::template::*;
 
 /// The catalog compiled into the library (catalog/PROVENANCE.md).
 const STANDARD_CATALOG: &str = include_str!("../../../catalog/standard_algorithms.json");
 
-/// The template catalog held in process memory, in registration order.
+/// The template catalog held in process memory, in registration order,
+/// with the catalog's entries: what the C API reports about a template.
 pub struct InMemoryTemplateRegistry {
     templates: Vec<Template>,
+    entries: Entries,
 }
 
 impl InMemoryTemplateRegistry {
+    #[cfg(test)]
     pub fn new() -> Self {
-        InMemoryTemplateRegistry { templates: Vec::new() }
+        InMemoryTemplateRegistry { templates: Vec::new(), entries: Entries::default() }
     }
 
     /// The registry filled from a catalog in JSON.
     pub fn from_catalog(json: &str) -> Result<Self, Error> {
-        let mut r = Self::new();
-        for t in parse_catalog(json)? {
+        let (templates, entries) = catalog::parse(json)?;
+        let mut r = InMemoryTemplateRegistry { templates: Vec::new(), entries };
+        for t in templates {
             r.register(t)?;
         }
         Ok(r)
+    }
+
+    /// The catalog entries of the registered templates (agc_template_info);
+    /// templates registered by hand have none.
+    pub fn entries(&self) -> &Entries {
+        &self.entries
     }
 
     /// The registry of the compiled-in standard catalog, parsed once per

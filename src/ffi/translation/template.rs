@@ -5,9 +5,9 @@
 use std::ffi::c_char;
 
 use super::{Packer, c_scope_spec, c_tribool};
-use crate::app::ScopeView;
+use crate::app::{ScopeView, SecurityGuarantees, Template};
 use crate::bindings::*;
-use crate::domain::core::ScopeSpecification;
+use crate::domain::core::{CryptoOperation, ScopeSpecification};
 use crate::proto::api::{self, algorithm_details::Algorithm};
 
 // Deprecated algorithms (3DES, Blowfish) are still catalog entries a caller
@@ -174,7 +174,7 @@ fn irregular_arm(a: &Algorithm, c: &mut agc_algorithm_params, p: &mut Packer, de
     }
 }
 
-pub fn c_guarantees(g: &api::SecurityGuarantees, p: &mut Packer) -> agc_security_guarantees {
+pub fn c_guarantees(g: &SecurityGuarantees, p: &mut Packer) -> agc_security_guarantees {
     let f = g.formal.unwrap_or_default();
     let pr = g.practical.unwrap_or_default();
     let b = g.bounds.clone().unwrap_or_default();
@@ -234,34 +234,40 @@ fn c_cyclonedx(x: &api::CycloneDxAlgorithmProperties, p: &mut Packer) -> agc_cyc
     }
 }
 
-/// A scope specification from the catalog. Templates are parsed when the
-/// catalog loads (G5), so a scope that does not parse is a bug here.
-fn catalog_scope(s: &api::ScopeSpecification) -> ScopeSpecification {
-    ScopeSpecification::from_proto(s).expect("catalog scopes are validated when the catalog loads")
-}
-
-fn operations(p: &mut Packer, ops: &[i32]) -> (*const agc_crypto_operation, usize) {
+fn operations(p: &mut Packer, ops: &[CryptoOperation]) -> (*const agc_crypto_operation, usize) {
     let ops: Vec<agc_crypto_operation> = ops.iter().map(|&o| o as u32).collect();
     (p.array(&ops), ops.len())
 }
 
+/// A template and its catalog entry: what agc_template_info reports. The
+/// model's template gives what it interprets (scopes, operations,
+/// guarantees, status); the entry gives what only the C API reports
+/// (display name, description, every algorithm parameter, CycloneDX).
+/// Both come from one catalog entry (adapters/storage/catalog.rs).
+#[derive(Debug, Clone)]
+pub struct DescribedTemplate {
+    pub template: Template,
+    pub entry: api::TemplateInfo,
+}
+
 /// The C record of a catalog template, its variable-length data in storage.
-pub fn c_template_info(t: &api::TemplateInfo, p: &mut Packer) -> agc_template_info {
-    let caps_slot = p.reserve_array::<agc_scoped_capabilities>(t.scoped_capabilities.len());
+pub fn c_template_info(d: &DescribedTemplate, p: &mut Packer) -> agc_template_info {
+    let (t, e) = (&d.template, &d.entry);
+    let caps_slot = p.reserve_array::<agc_scoped_capabilities>(t.capabilities().len());
     let caps: Vec<agc_scoped_capabilities> = t
-        .scoped_capabilities
+        .capabilities()
         .iter()
-        .map(|sc| {
-            let (operations, operations_count) = operations(p, &sc.operations);
+        .map(|cap| {
+            let (operations, operations_count) = operations(p, &cap.operations);
             let mut c = agc_scoped_capabilities {
-                scope: c_scope_spec(&catalog_scope(sc.scope.as_ref().expect("catalog scopes are present")), p),
+                scope: c_scope_spec(&cap.spec, p),
                 operations,
                 operations_count,
                 has_security_guarantees: 0,
                 // "No claim": every tribool UNSET, every count 0.
-                security_guarantees: c_guarantees(&api::SecurityGuarantees::default(), p),
+                security_guarantees: c_guarantees(&SecurityGuarantees::default(), p),
             };
-            if let Some(g) = &sc.security_guarantees {
+            if let Some(g) = &cap.security_guarantees {
                 c.has_security_guarantees = 1;
                 c.security_guarantees = c_guarantees(g, p);
             }
@@ -269,29 +275,29 @@ pub fn c_template_info(t: &api::TemplateInfo, p: &mut Packer) -> agc_template_in
         })
         .collect();
     p.fill_array(caps_slot, &caps);
-    let (standards, standards_count) = strs(p, &t.standards);
+    let (standards, standards_count) = strs(p, t.standards());
 
     let mut c: agc_template_info = zeroed();
     c.struct_size = size_of::<agc_template_info>();
-    c.template_id = p.str(&t.template_id);
-    c.display_name = p.str(&t.display_name);
-    c.description = p.str(&t.description);
+    c.template_id = p.str(t.id());
+    c.display_name = p.str(&e.display_name);
+    c.description = p.str(&e.description);
     c.scoped_capabilities = caps_slot.cast_const();
     c.scoped_capabilities_count = caps.len();
-    c.algorithm = c_algorithm_details(t.algorithm.as_ref().expect("catalog templates have an algorithm"), p, 0);
-    c.status = t.status as u32;
-    c.deprecation_notice = p.str(&t.deprecation_notice);
+    c.algorithm = c_algorithm_details(e.algorithm.as_ref().expect("catalog templates have an algorithm"), p, 0);
+    c.status = t.status() as u32;
+    c.deprecation_notice = p.str(&e.deprecation_notice);
     c.standards = standards;
     c.standards_count = standards_count;
-    if let Some(x) = &t.cyclonedx {
+    if let Some(x) = &e.cyclonedx {
         c.has_cyclonedx = 1;
         c.cyclonedx = c_cyclonedx(x, p);
     }
-    if let Some(g) = &t.security_guarantees {
+    if let Some(g) = t.security_guarantees() {
         c.has_security_guarantees = 1;
         c.security_guarantees = c_guarantees(g, p);
     }
-    c.key_material_family = p.str(&t.key_material_family);
+    c.key_material_family = p.str(t.key_material_family());
     c
 }
 
@@ -372,11 +378,12 @@ mod tests {
         let reg = InMemoryTemplateRegistry::standard();
         let mut kinds = std::collections::BTreeSet::new();
         for t in reg.list() {
-            let info = t.info();
+            let d = DescribedTemplate { template: t.clone(), entry: reg.entries().get(t.id()).unwrap().clone() };
+            let info = &d.entry;
             let mut buf = vec![0u64; 4096];
             let region = agc_buf { data: buf.as_mut_ptr().cast(), cap: buf.len() * 8 };
             let mut used = 0;
-            let c = pack_exact(region, &mut used, |p| c_template_info(info, p)).unwrap();
+            let c = pack_exact(region, &mut used, |p| c_template_info(&d, p)).unwrap();
             assert_eq!(s(c.template_id), info.template_id);
             assert_eq!(s(c.display_name), info.display_name);
             assert_eq!(s(c.key_material_family), info.key_material_family);

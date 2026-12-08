@@ -15,11 +15,10 @@ use crate::ffi::error::FfiError;
 use crate::ffi::exports::core::{clear_handle, context};
 use crate::ffi::guard::{guard, guard_value};
 use crate::ffi::translation::{
-    Packer, c_matched_provider, c_provider_info, c_provider_instance, c_scope_info, c_template_info, optional_str,
+    DescribedTemplate, Packer, c_matched_provider, c_provider_info, c_provider_instance, c_scope_info, c_template_info, optional_str,
     pack, pack_exact, provider_requirements, required_str, scope_spec,
 };
 use crate::ffi::versioned;
-use crate::proto::api;
 use crate::domain::core::TemplateStatus;
 
 /// A snapshot to iterate over.
@@ -88,7 +87,7 @@ fn required_out<T>(out: *mut *mut T, what: &str) -> Result<(), FfiError> {
     Ok(())
 }
 
-fn fill_template(t: &api::TemplateInfo, resp: &mut agc_template_info_response) -> Result<(), FfiError> {
+fn fill_template(t: &DescribedTemplate, resp: &mut agc_template_info_response) -> Result<(), FfiError> {
     resp.template_info = pack(resp.storage, &mut resp.storage_used, |p| c_template_info(t, p))?;
     Ok(())
 }
@@ -131,7 +130,7 @@ unsafe fn write_entries<T: Copy>(array: *mut T, entries: &[T]) {
 
 // --- agc_discovery.h --------------------------------------------------------
 
-type TemplateIter = Iter<api::TemplateInfo>;
+type TemplateIter = Iter<DescribedTemplate>;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn agc_list_templates(
@@ -178,7 +177,12 @@ pub unsafe extern "C" fn agc_list_templates(
                 unsafe { required_str(*standards.items.add(i), "required_standards") }.map(str::to_owned)
             })
             .collect::<Result<_, _>>()?;
-        let items = ctx.discovery.list_templates(&TemplateFilter { scope_spec, allowed_statuses, required_standards });
+        let items = ctx
+            .discovery
+            .list_templates(&TemplateFilter { scope_spec, allowed_statuses, required_standards })
+            .into_iter()
+            .map(|t| ctx.describe(t))
+            .collect::<Result<Vec<_>, _>>()?;
         // SAFETY: out_iter is non-NULL (checked) and points to the caller's variable.
         unsafe { start::<_, agc_template_iter>(items, out_iter) };
         Ok(())
@@ -210,7 +214,7 @@ pub unsafe extern "C" fn agc_get_template(
         let id = unsafe { optional_str(template_id, "template_id") }?.unwrap_or_default();
         // SAFETY: resp is NULL or the caller's struct with struct_size accessible bytes.
         let mut out = unsafe { versioned::read(resp, "resp") }?;
-        let t = ctx.discovery.get_template(id)?;
+        let t = ctx.described_template(id)?;
         let result = fill_template(&t, &mut out);
         // SAFETY: resp passed versioned::read above.
         unsafe { versioned::write_back(resp, &out) };

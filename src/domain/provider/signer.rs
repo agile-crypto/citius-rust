@@ -1,6 +1,5 @@
 use super::{Encoding, StoredKey};
-use crate::domain::core::Error;
-use crate::proto::api;
+use crate::domain::core::{Algorithm, Error, HashAlgorithm, ProviderOutput};
 
 /// The context a signature is bound to (the C API's `agc_sign_params`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,34 +17,34 @@ pub enum SignContext {
 pub trait Signer: Send + Sync {
     /// The longest signature the algorithm produces (DER-encoded ECDSA
     /// signatures vary in length).
-    fn signature_len_bound(&self, algorithm: &api::AlgorithmDetails) -> Result<usize, Error>;
+    fn signature_len_bound(&self, algorithm: &Algorithm) -> Result<usize, Error>;
 
     /// The output a signature carries (the "no output" kind, with the
     /// signature's encoding): the shape of the metadata, for sizing it.
-    fn output_shape(&self, algorithm: &api::AlgorithmDetails) -> Result<api::ProviderOutput, Error>;
+    fn output_shape(&self, algorithm: &Algorithm) -> Result<ProviderOutput, Error>;
 
     /// Whether a digest of `hash` with this length is one the algorithm
     /// signs: the check `sign_digest` makes, without key or randomness, so
     /// a size query fails exactly as the operation would.
     fn check_digest(
         &self,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         digest: &[u8],
-        hash: api::HashAlgorithm,
+        hash: HashAlgorithm,
     ) -> Result<(), Error>;
 
     fn sign(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         message: &[u8],
         context: &SignContext,
-    ) -> Result<(Vec<u8>, api::ProviderOutput), Error>;
+    ) -> Result<(Vec<u8>, ProviderOutput), Error>;
 
     fn verify(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         message: &[u8],
         signature: &[u8],
         context: &SignContext,
@@ -55,7 +54,7 @@ pub trait Signer: Send + Sync {
     /// algorithm: the one its generated keys carry. Go hardcodes this per
     /// provider type and template (`publicKeyFormats`) and plans to have
     /// providers report it, as here.
-    fn public_key_encoding(&self, algorithm: &api::AlgorithmDetails) -> Result<Encoding, Error>;
+    fn public_key_encoding(&self, algorithm: &Algorithm) -> Result<Encoding, Error>;
 
     /// `verify` with a public key the caller supplies, in
     /// `public_key_encoding` (Go: VerifyWithPublicKey). A key that does not
@@ -63,7 +62,7 @@ pub trait Signer: Send + Sync {
     fn verify_with_public_key(
         &self,
         public_key: &[u8],
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         message: &[u8],
         signature: &[u8],
         context: &SignContext,
@@ -73,18 +72,18 @@ pub trait Signer: Send + Sync {
     fn sign_digest(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         digest: &[u8],
-        hash: api::HashAlgorithm,
+        hash: HashAlgorithm,
         context: &SignContext,
-    ) -> Result<(Vec<u8>, api::ProviderOutput), Error>;
+    ) -> Result<(Vec<u8>, ProviderOutput), Error>;
 
     fn verify_digest(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         digest: &[u8],
-        hash: api::HashAlgorithm,
+        hash: HashAlgorithm,
         signature: &[u8],
         context: &SignContext,
     ) -> Result<bool, Error>;

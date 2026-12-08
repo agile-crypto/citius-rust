@@ -3,11 +3,10 @@ use std::time::SystemTime;
 
 use super::key_orchestrator::{approved, held, not_found, security_info};
 use super::{KeyMetadata, KeyOrchestrator, TransformSpec};
-use crate::domain::core::{Code, Error, Operation};
+use crate::domain::core::{Code, Error, ImplementationProperties, MigrationStrategy as Strategy, Operation};
 use crate::domain::key::{Key, Origin, Provenance, Version};
 use crate::domain::provider::{Backend, Requirements, StoredKey, transfer_of};
 use crate::domain::template::Template;
-use crate::proto::api::{self, MigrationStrategy as Strategy};
 
 /// Where a key should go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +43,7 @@ pub struct MigrationResult {
     pub source_version: u32,
     pub target_kind: String,
     pub target_instance: String,
-    pub target_implementation: api::ImplementationProperties,
+    pub target_implementation: ImplementationProperties,
 }
 
 /// One strategy assessed for a key (Go: StrategyAssessment).
@@ -72,7 +71,7 @@ pub struct MigrationValidation {
     pub source_kind: Option<String>,
     pub source_instance: String,
     pub extractable: bool,
-    pub source_implementation: Option<api::ImplementationProperties>,
+    pub source_implementation: Option<ImplementationProperties>,
     pub options: Vec<StrategyAssessment>,
     /// `Unspecified` when no assessed strategy is feasible.
     pub recommended: Strategy,
@@ -178,7 +177,7 @@ impl KeyOrchestrator {
         }
         let Migration { mut key, version, template, source } = self.load_migration(&spec.key_name)?;
         let target = self.check_migration(&key, &version, &template, source.as_ref(), &spec)?;
-        let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+        let algorithm = template.algorithm();
 
         let (material, provenance, preserved) = match spec.strategy {
             Strategy::ProviderSwitch => {
@@ -471,7 +470,7 @@ fn source_feasibility(
     if !transfers_material(s) {
         return Ok(());
     }
-    let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+    let algorithm = template.algorithm();
     let source = source.ok_or_else(|| {
         not_feasible(format!("provider {} is not registered, so nothing vouches for its material", version.provider()))
     })?;
@@ -511,7 +510,7 @@ fn target_feasibility(
     version: &Version,
     template: &Template,
 ) -> Result<(), Error> {
-    let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+    let algorithm = template.algorithm();
     let accept = transfer_of(target, algorithm).accept;
     let emit = source.map(|s| transfer_of(s.as_ref(), algorithm).emit).unwrap_or_default();
     let refused = |why: String| Err(not_feasible(format!("{s:?} to provider {} is not possible: {why}", target.name())));
@@ -691,7 +690,7 @@ mod tests {
     #[test]
     fn a_fips_level_3_target_takes_no_plaintext_material() {
         let hsm = fake("hsm").with(|i| {
-            i.fips_140 = Some(api::Fips140Certification { certified: true, level: 3, ..Default::default() })
+            i.fips_140 = Some(crate::domain::core::Fips140Certification { certified: true, level: 3, ..Default::default() })
         });
         let ko = orchestrator(vec![fake("a"), hsm]);
         with_key(&ko);

@@ -4,11 +4,12 @@ use ml_dsa::signature::Keypair;
 use zeroize::Zeroizing;
 
 use super::stack_budget::{self, EcCurve, MlDsaOp, ml_dsa_kib};
-use crate::domain::core::{Code, Error};
+use crate::domain::core::{
+    Algorithm, Code, EllipticCurve, Error, ImplementationProperties, MlDsaParameterSet, ProviderType,
+};
 use crate::domain::provider::{
     Backend, Capability, Channels, Cipher, Encoding, GeneratedKey, ProviderDescription, Signer, Transfer,
 };
-use crate::proto::api::{self, algorithm_details::Algorithm};
 
 /// The software provider, built on the RustCrypto crates. Stateless: the
 /// key material it generates is returned to the core, which stores it
@@ -66,8 +67,8 @@ impl Backend for RustCrypto {
     /// validation, no audit, and no constant-time or side-channel claims:
     /// the crates aim for constant time but make no audited guarantee, and
     /// the post-quantum ones are new.
-    fn implementation(&self) -> api::ImplementationProperties {
-        api::ImplementationProperties {
+    fn implementation(&self) -> ImplementationProperties {
+        ImplementationProperties {
             implementation_language: "rust".into(),
             memory_safe_language: Some(true),
             ..Default::default()
@@ -79,7 +80,7 @@ impl Backend for RustCrypto {
         Some(ProviderDescription {
             name: "Rust cryptography (RustCrypto and ed25519-dalek)",
             description: "In-process software provider: the RustCrypto crates, with ed25519-dalek for Ed25519.",
-            provider_type: api::ProviderType::Software,
+            provider_type: ProviderType::Software,
             default_implementation: self.implementation(),
         })
     }
@@ -87,13 +88,14 @@ impl Backend for RustCrypto {
     /// Stateless: every key it generates is the payload the core stores, and
     /// it takes such payloads back, in the encoding it generates them in.
     /// No plaintext export or import, no key wrapping (yet).
-    fn transfer(&self, algorithm: &api::AlgorithmDetails) -> Transfer {
-        let encoding = match algorithm.algorithm.as_ref() {
-            Some(Algorithm::Ecdsa(_)) => Encoding::Sec1Der,
-            Some(Algorithm::Ed25519(_) | Algorithm::MlDsa(_)) => Encoding::Pkcs8Der,
-            Some(Algorithm::AesGcm(_) | Algorithm::AesCbc(_) | Algorithm::AesCtr(_) | Algorithm::Chacha20Poly1305(_)) => {
-                Encoding::Raw
-            }
+    fn transfer(&self, algorithm: &Algorithm) -> Transfer {
+        let encoding = match algorithm {
+            Algorithm::Ecdsa { .. } => Encoding::Sec1Der,
+            Algorithm::Ed25519 { .. } | Algorithm::MlDsa { .. } => Encoding::Pkcs8Der,
+            Algorithm::AesGcm { .. }
+            | Algorithm::AesCbc { .. }
+            | Algorithm::AesCtr { .. }
+            | Algorithm::ChaCha20Poly1305 { .. } => Encoding::Raw,
             _ => return Transfer::default(),
         };
         let stored = Channels { stored_payload: vec![encoding], ..Default::default() };
@@ -108,36 +110,32 @@ impl Backend for RustCrypto {
         Some(self)
     }
 
-    fn generate_key(&self, algorithm: &api::AlgorithmDetails) -> Result<GeneratedKey, Error> {
+    fn generate_key(&self, algorithm: &Algorithm) -> Result<GeneratedKey, Error> {
         const OP: &str = "RustCrypto::generate_key";
-        match algorithm.algorithm.as_ref() {
-            Some(Algorithm::AesGcm(p)) => symmetric(aes_key_bytes(p.key_size_bits)?),
-            Some(Algorithm::AesCbc(p)) => symmetric(aes_key_bytes(p.key_size_bits)?),
-            Some(Algorithm::AesCtr(p)) => symmetric(aes_key_bytes(p.key_size_bits)?),
-            Some(Algorithm::Chacha20Poly1305(_)) => symmetric(32),
-            Some(Algorithm::Ed25519(_)) => ed25519(),
+        match algorithm {
+            Algorithm::AesGcm { key_bits, .. }
+            | Algorithm::AesCbc { key_bits, .. }
+            | Algorithm::AesCtr { key_bits, .. } => symmetric(aes_key_bytes(*key_bits)?),
+            Algorithm::ChaCha20Poly1305 { .. } => symmetric(32),
+            Algorithm::Ed25519 { .. } => ed25519(),
             // Stack-hungry: on a big enough stack (stack_budget, F12).
-            Some(Algorithm::Ecdsa(p)) => match api::EllipticCurve::try_from(p.curve) {
-                Ok(api::EllipticCurve::P256) => stack_budget::ecdsa(EcCurve::P256, ecdsa::<p256::NistP256>),
-                Ok(api::EllipticCurve::P384) => stack_budget::ecdsa(EcCurve::P384, ecdsa::<p384::NistP384>),
-                Ok(api::EllipticCurve::P521) => stack_budget::ecdsa(EcCurve::P521, ecdsa::<p521::NistP521>),
-                _ => Err(Error::new(Code::NotImplemented, OP, format!("ECDSA curve {} is not supported", p.curve))),
+            Algorithm::Ecdsa { curve, .. } => match curve {
+                EllipticCurve::P256 => stack_budget::ecdsa(EcCurve::P256, ecdsa::<p256::NistP256>),
+                EllipticCurve::P384 => stack_budget::ecdsa(EcCurve::P384, ecdsa::<p384::NistP384>),
+                EllipticCurve::P521 => stack_budget::ecdsa(EcCurve::P521, ecdsa::<p521::NistP521>),
+                c => Err(Error::new(Code::NotImplemented, OP, format!("ECDSA curve {c:?} is not supported"))),
             },
-            Some(Algorithm::MlDsa(p)) => match api::MlDsaParameterSet::try_from(p.parameter_set) {
-                Ok(api::MlDsaParameterSet::MlDsa44) => {
+            Algorithm::MlDsa { parameter_set, .. } => match parameter_set {
+                MlDsaParameterSet::MlDsa44 => {
                     stack_budget::run(ml_dsa_kib(44, MlDsaOp::Keygen), ml_dsa::<ml_dsa::MlDsa44>)
                 }
-                Ok(api::MlDsaParameterSet::MlDsa65) => {
+                MlDsaParameterSet::MlDsa65 => {
                     stack_budget::run(ml_dsa_kib(65, MlDsaOp::Keygen), ml_dsa::<ml_dsa::MlDsa65>)
                 }
-                Ok(api::MlDsaParameterSet::MlDsa87) => {
+                MlDsaParameterSet::MlDsa87 => {
                     stack_budget::run(ml_dsa_kib(87, MlDsaOp::Keygen), ml_dsa::<ml_dsa::MlDsa87>)
                 }
-                _ => Err(Error::new(
-                    Code::NotImplemented,
-                    OP,
-                    format!("ML-DSA parameter set {} is not supported", p.parameter_set),
-                )),
+                p => Err(Error::new(Code::NotImplemented, OP, format!("ML-DSA parameter set {p:?} is not supported"))),
             },
             _ => Err(Error::new(Code::NotImplemented, OP, "algorithm not supported by the rustcrypto provider")),
         }
@@ -228,10 +226,10 @@ mod tests {
     use crate::domain::template::TemplateRegistry;
     use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 
-    /// The algorithm details the catalog gives a template.
-    fn algorithm(id: &str) -> api::AlgorithmDetails {
+    /// The algorithm the catalog gives a template.
+    fn algorithm(id: &str) -> Algorithm {
         let catalog = InMemoryTemplateRegistry::standard();
-        catalog.get(id).unwrap_or_else(|| panic!("{id} is not in the catalog")).info().algorithm.clone().unwrap()
+        catalog.get(id).unwrap_or_else(|| panic!("{id} is not in the catalog")).algorithm().clone()
     }
 
     fn generate(id: &str) -> GeneratedKey {

@@ -17,11 +17,12 @@ use sha2::Digest;
 use zeroize::Zeroizing;
 
 use super::RustCrypto;
-use crate::adapters::storage::InMemoryTemplateRegistry;
-use crate::wire::metadata::{self, MetadataEncoding};
+use crate::adapters::storage::{InMemoryTemplateRegistry, model_algorithm};
+use crate::domain::core::{Algorithm, Ed25519Variant, EllipticCurve, HashAlgorithm, OperationMetadata};
 use crate::domain::provider::{Backend, EncryptParams, Encoding, GeneratedKey, SignContext};
 use crate::domain::template::TemplateRegistry;
-use crate::proto::api::{self, HashAlgorithm, algorithm_details::Algorithm};
+use crate::proto::api;
+use crate::wire::metadata::{self, MetadataEncoding};
 
 /// One artifact and everything needed to check it. Bytes are hex.
 #[derive(Serialize, Deserialize)]
@@ -88,20 +89,20 @@ fn encoding_of(name: &str) -> Encoding {
 
 /// What each template is exercised with: the operation, and for digest
 /// signing the hash.
-fn kind_of(a: &api::AlgorithmDetails) -> (&'static str, HashAlgorithm) {
-    match a.algorithm.as_ref() {
-        Some(Algorithm::Ecdsa(p)) if p.hash == HashAlgorithm::Unspecified as i32 => {
-            let hash = match api::EllipticCurve::try_from(p.curve) {
-                Ok(api::EllipticCurve::P256) => HashAlgorithm::Sha256,
-                Ok(api::EllipticCurve::P384) => HashAlgorithm::Sha384,
+fn kind_of(a: &Algorithm) -> (&'static str, HashAlgorithm) {
+    match *a {
+        Algorithm::Ecdsa { hash: HashAlgorithm::Unspecified, curve, .. } => {
+            let hash = match curve {
+                EllipticCurve::P256 => HashAlgorithm::Sha256,
+                EllipticCurve::P384 => HashAlgorithm::Sha384,
                 _ => HashAlgorithm::Sha512,
             };
             ("digest_sign", hash)
         }
-        Some(Algorithm::Ed25519(p)) if p.variant == api::Ed25519Variant::Ph as i32 => {
-            ("digest_sign", HashAlgorithm::Sha512)
+        Algorithm::Ed25519 { variant: Ed25519Variant::Ph } => ("digest_sign", HashAlgorithm::Sha512),
+        Algorithm::Ecdsa { .. } | Algorithm::Ed25519 { .. } | Algorithm::MlDsa { .. } => {
+            ("sign", HashAlgorithm::Unspecified)
         }
-        Some(Algorithm::Ecdsa(_) | Algorithm::Ed25519(_) | Algorithm::MlDsa(_)) => ("sign", HashAlgorithm::Unspecified),
         _ => ("encrypt", HashAlgorithm::Unspecified),
     }
 }
@@ -114,13 +115,15 @@ fn digest(hash: HashAlgorithm, m: &[u8]) -> Vec<u8> {
     }
 }
 
-fn is_aead(a: &api::AlgorithmDetails) -> bool {
-    matches!(a.algorithm, Some(Algorithm::AesGcm(_) | Algorithm::Chacha20Poly1305(_)))
+fn is_aead(a: &Algorithm) -> bool {
+    matches!(a, Algorithm::AesGcm { .. } | Algorithm::ChaCha20Poly1305 { .. })
 }
 
 const MESSAGE: &[u8] = b"agilecrypto <-> citius-server interop";
 
-fn export_case(template: &str, algorithm: &api::AlgorithmDetails, context: Option<&[u8]>) -> Case {
+/// `algorithm` is the model's view of `published`, the catalog's
+/// algorithm details, which Go receives as protobuf.
+fn export_case(template: &str, algorithm: &Algorithm, published: &api::AlgorithmDetails, context: Option<&[u8]>) -> Case {
     let key = RustCrypto.generate_key(algorithm).unwrap();
     let sign_context = context.map_or(SignContext::None, |c| SignContext::Domain(c.to_vec()));
     let (kind, hash) = kind_of(algorithm);
@@ -144,22 +147,22 @@ fn export_case(template: &str, algorithm: &api::AlgorithmDetails, context: Optio
             (MESSAGE.to_vec(), cipher.encrypt(key.as_stored(), algorithm, MESSAGE, &params).unwrap())
         }
     };
-    let md = api::OperationMetadata {
+    let md = OperationMetadata {
         key_version: 1,
-        provider_output: Some(output.clone()),
+        provider_output: output.clone(),
         // What the library stamps (app::API_VERSION; adapters may not
         // import the app layer).
         api_version: "1.0".into(),
         user_context: BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
         // Digest signing records its hash, as the library does.
-        digest_hash: if kind == "digest_sign" { hash as i32 } else { HashAlgorithm::Unspecified as i32 },
+        digest_hash: if kind == "digest_sign" { hash } else { HashAlgorithm::Unspecified },
     };
     let encoded = metadata::encode(&md, MetadataEncoding::Protobuf).unwrap();
     let (public, public_encoding) = key.public.clone().unwrap_or_default_pair();
     Case {
         template: template.to_owned(),
         kind: kind.to_owned(),
-        algorithm: hex(&algorithm.encode_to_vec()),
+        algorithm: hex(&published.encode_to_vec()),
         private: hex(&key.private),
         private_encoding: encoding_name(key.private_encoding).to_owned(),
         public: hex(&public),
@@ -169,7 +172,7 @@ fn export_case(template: &str, algorithm: &api::AlgorithmDetails, context: Optio
         hash: hash as i32,
         aad: aad.as_deref().map(hex),
         artifact: hex(&artifact),
-        provider_output: hex(&output.encode_to_vec()),
+        provider_output: hex(&metadata::output_to_proto(&output).encode_to_vec()),
         metadata: hex(&encoded[1..]),
     }
 }
@@ -190,10 +193,11 @@ fn export() {
     let templates = InMemoryTemplateRegistry::standard();
     let mut cases = Vec::new();
     for id in RustCrypto.supported_templates() {
-        let algorithm = templates.get(id).unwrap().info().algorithm.clone().unwrap();
-        cases.push(export_case(id, &algorithm, None));
-        if matches!(algorithm.algorithm, Some(Algorithm::MlDsa(_))) {
-            cases.push(export_case(id, &algorithm, Some(b"interop-context")));
+        let algorithm = templates.get(id).unwrap().algorithm();
+        let published = templates.entries().get(id).unwrap().algorithm.as_ref().unwrap();
+        cases.push(export_case(id, algorithm, published, None));
+        if matches!(algorithm, Algorithm::MlDsa { .. }) {
+            cases.push(export_case(id, algorithm, published, Some(b"interop-context")));
         }
     }
     let v = Vectors { producer: "agilecrypto rustcrypto provider".into(), cases };
@@ -203,7 +207,9 @@ fn export() {
 /// Checks one Go case; returns a failure description, if any.
 fn check_go_case(c: &Case) -> Result<(), String> {
     let algorithm = api::AlgorithmDetails::decode(&*unhex(&c.algorithm)).map_err(|e| format!("algorithm: {e}"))?;
+    let algorithm = model_algorithm(&algorithm).map_err(|e| format!("algorithm: {e}"))?;
     let output = api::ProviderOutput::decode(&*unhex(&c.provider_output)).map_err(|e| format!("output: {e}"))?;
+    let output = metadata::output_from_proto(output).map_err(|e| format!("output: {e}"))?;
     let public = (!c.public.is_empty()).then(|| (unhex(&c.public), encoding_of(&c.public_encoding)));
     let key = GeneratedKey {
         private: Zeroizing::new(unhex(&c.private)),
@@ -246,8 +252,8 @@ fn check_go_case(c: &Case) -> Result<(), String> {
     // hash in digest_hash (api v0.3.0), which the strict decoder now accepts.
     let md = metadata::decode_body(MetadataEncoding::Protobuf, &unhex(&c.metadata))
         .map_err(|e| format!("metadata: {e:?}"))?;
-    let want_hash = if c.kind == "digest_sign" { hash as i32 } else { HashAlgorithm::Unspecified as i32 };
-    if md.key_version != 1 || md.provider_output.as_ref() != Some(&output) || md.digest_hash != want_hash {
+    let want_hash = if c.kind == "digest_sign" { hash } else { HashAlgorithm::Unspecified };
+    if md.key_version != 1 || md.provider_output != output || md.digest_hash != want_hash {
         return Err(format!("metadata decoded to {md:?}"));
     }
     Ok(())

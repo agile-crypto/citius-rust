@@ -8,11 +8,11 @@ use crate::ffi::error::FfiError;
 use crate::ffi::exports::core::context;
 use crate::ffi::guard::guard;
 use crate::ffi::translation::{
-    Packer, c_impl_props, c_key_info, c_template_info, optional_str, pack, required_str, scope_spec, strs,
+    DescribedTemplate, Packer, c_impl_props, c_key_info, c_template_info, optional_str, pack, required_str, scope_spec, strs,
     wants_template, write_template,
 };
+use crate::domain::core::MigrationStrategy;
 use crate::ffi::versioned;
-use crate::proto::api;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn agc_migrate_key(
@@ -32,7 +32,7 @@ pub unsafe extern "C" fn agc_migrate_key(
         // SAFETY: the pointers in params are NULL or valid (agc_key.h contract).
         let spec = unsafe { migrate_spec(&p) }?;
         let template_of =
-            |r: &MigrationResult| if wants_tmpl { ctx.discovery.get_template(&r.key.template_id).ok() } else { None };
+            |r: &MigrationResult| if wants_tmpl { ctx.described_template(&r.key.template_id).ok() } else { None };
 
         // The records the caller asked for are size-checked before the key
         // moves (agc_key.h): on BUFFER_TOO_SMALL no key has been touched.
@@ -95,10 +95,10 @@ unsafe fn migrate_spec(p: &agc_migrate_key_params) -> Result<MigrateSpec, FfiErr
     Ok(MigrateSpec { key_name, target, strategy: strategy(p.strategy, "strategy")? })
 }
 
-fn strategy(v: agc_migration_strategy, what: &str) -> Result<api::MigrationStrategy, FfiError> {
+fn strategy(v: agc_migration_strategy, what: &str) -> Result<MigrationStrategy, FfiError> {
     i32::try_from(v)
         .ok()
-        .and_then(|v| api::MigrationStrategy::try_from(v).ok())
+        .and_then(|v| MigrationStrategy::try_from(v).ok())
         .ok_or_else(|| FfiError::invalid(format!("{what} {v} is not a known strategy")))
 }
 
@@ -118,14 +118,14 @@ fn layout_migration(
     want_info: bool,
     want_report: bool,
     wants_props: bool,
-    template: Option<&api::TemplateInfo>,
+    template: Option<&DescribedTemplate>,
     p: &mut Packer,
 ) -> MigrationRecords {
     let info = want_info.then(|| c_key_info(&r.key, p));
     let template = template.filter(|_| want_info).map(|t| c_template_info(t, p));
     let props = (want_report && wants_props).then(|| c_impl_props(&r.target_implementation, p));
     let report = want_report.then(|| {
-        let archived = r.strategy == api::MigrationStrategy::RekeyAndArchive;
+        let archived = r.strategy == MigrationStrategy::RekeyAndArchive;
         agc_migration_report {
             struct_size: size_of::<agc_migration_report>(),
             strategy_used: r.strategy as u32,
@@ -157,7 +157,7 @@ fn layout_migration(
 fn fill_migrate_response(
     out: &mut agc_migrate_key_response,
     r: &MigrationResult,
-    template: Option<&api::TemplateInfo>,
+    template: Option<&DescribedTemplate>,
 ) -> Result<(), FfiError> {
     let (want_info, want_report) = (out.want_key_info != 0, out.want_report != 0);
     let props_out = out.report.target_implementation_properties;
@@ -338,17 +338,17 @@ mod tests {
                 scope_spec: ScopeSpecification::any_of(Scope::Aead(AeadScope::Standard)),
                 extractable: false,
                 public_key: None,
-                implementation: api::ImplementationProperties::default(),
-                origin: api::KeyOrigin::Generated,
+                implementation: crate::domain::core::ImplementationProperties::default(),
+                origin: crate::domain::core::KeyOrigin::Generated,
             },
-            strategy: api::MigrationStrategy::RekeyAndArchive,
+            strategy: MigrationStrategy::RekeyAndArchive,
             key_bytes_preserved: false,
             source_kind: "software".into(),
             source_instance: "rustcrypto".into(),
             source_version: 1,
             target_kind: "hsm".into(),
             target_instance: "hsm-1".into(),
-            target_implementation: api::ImplementationProperties {
+            target_implementation: crate::domain::core::ImplementationProperties {
                 implementation_language: "c".into(),
                 constant_time: Some(true),
                 ..Default::default()
@@ -375,21 +375,12 @@ mod tests {
 
     #[test]
     fn the_template_is_written_with_the_record_when_asked_for() {
-        use crate::proto::api::{AeadScopeSpec, scope_specification::ScopeSpec};
-        let template = api::TemplateInfo {
-            template_id: "chacha20-poly1305".into(),
-            scoped_capabilities: vec![api::ScopedCapabilities {
-                scope: Some(api::ScopeSpecification {
-                    scope_spec: Some(ScopeSpec::Aead(AeadScopeSpec {
-                        scope: AeadScope::Standard as i32,
-                        ..Default::default()
-                    })),
-                }),
-                operations: vec![api::CryptoOperation::Encrypt as i32],
-                ..Default::default()
-            }],
-            algorithm: Some(Default::default()),
-            ..Default::default()
+        use crate::adapters::storage::InMemoryTemplateRegistry;
+        use crate::domain::template::TemplateRegistry;
+        let reg = InMemoryTemplateRegistry::standard();
+        let template = DescribedTemplate {
+            template: reg.get("chacha20-poly1305").unwrap().clone(),
+            entry: reg.entries().get("chacha20-poly1305").unwrap().clone(),
         };
         let mut storage = [0u8; 4096];
         // SAFETY: integers and raw pointers only; all zeros, then the size, is AGC_INIT.
@@ -447,7 +438,7 @@ mod tests {
     #[test]
     fn an_option_carries_its_security_notes() {
         let o = StrategyAssessment {
-            strategy: api::MigrationStrategy::RekeyAndDestroy,
+            strategy: MigrationStrategy::RekeyAndDestroy,
             feasible: false,
             reason: "no".into(),
             target_instance: None,

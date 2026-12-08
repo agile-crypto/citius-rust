@@ -19,9 +19,11 @@ use super::RustCrypto;
 use super::derived::{self, public_value};
 use super::public_cache::Cached;
 use super::stack_budget::{self, EcCurve, MlDsaOp, ml_dsa_kib};
-use crate::domain::core::{Code, Error, hash_output_len};
+use crate::domain::core::{
+    Algorithm, AlgorithmOutput, Code, Ed25519Variant, EllipticCurve, Error, HashAlgorithm, MlDsaParameterSet,
+    ProviderOutput, SignatureFormat, hash_output_len,
+};
 use crate::domain::provider::{Encoding, SignContext, Signer, StoredKey};
-use crate::proto::api::{self, HashAlgorithm, algorithm_details::Algorithm, provider_output::AlgorithmOutput};
 
 const OP: &str = "RustCrypto::sign";
 
@@ -84,22 +86,22 @@ fn not_supported(what: impl std::fmt::Display) -> Error {
     Error::new(Code::NotImplemented, OP, format!("{what} is not supported by the rustcrypto provider"))
 }
 
-fn scheme(algorithm: &api::AlgorithmDetails) -> Result<Scheme, Error> {
-    match algorithm.algorithm.as_ref() {
-        Some(Algorithm::Ecdsa(p)) => {
-            if api::SignatureFormat::try_from(p.signature_format) != Ok(api::SignatureFormat::Der) {
-                return Err(not_supported(format_args!("ECDSA signature format {}", p.signature_format)));
+fn scheme(algorithm: &Algorithm) -> Result<Scheme, Error> {
+    match *algorithm {
+        Algorithm::Ecdsa { curve, hash, signature_format, deterministic: _ } => {
+            if signature_format != SignatureFormat::Der {
+                return Err(not_supported(format_args!("ECDSA signature format {signature_format:?}")));
             }
-            let curve = match api::EllipticCurve::try_from(p.curve) {
-                Ok(api::EllipticCurve::P256) => Curve::P256,
-                Ok(api::EllipticCurve::P384) => Curve::P384,
-                Ok(api::EllipticCurve::P521) => Curve::P521,
-                _ => return Err(not_supported(format_args!("ECDSA curve {}", p.curve))),
+            let curve = match curve {
+                EllipticCurve::P256 => Curve::P256,
+                EllipticCurve::P384 => Curve::P384,
+                EllipticCurve::P521 => Curve::P521,
+                c => return Err(not_supported(format_args!("ECDSA curve {c:?}"))),
             };
-            let hash = match HashAlgorithm::try_from(p.hash) {
-                Ok(HashAlgorithm::Unspecified) => None,
-                Ok(h @ (HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512)) => Some(h),
-                _ => return Err(not_supported(format_args!("ECDSA message hash {}", p.hash))),
+            let hash = match hash {
+                HashAlgorithm::Unspecified => None,
+                h @ (HashAlgorithm::Sha256 | HashAlgorithm::Sha384 | HashAlgorithm::Sha512) => Some(h),
+                h => return Err(not_supported(format_args!("ECDSA message hash {h:?}"))),
             };
             // A message hash at least as strong as the curve (Go: curveMinHash).
             if let Some(h) = hash
@@ -113,19 +115,19 @@ fn scheme(algorithm: &api::AlgorithmDetails) -> Result<Scheme, Error> {
             }
             Ok(Scheme::Ecdsa { curve, hash })
         }
-        Some(Algorithm::Ed25519(p)) => match api::Ed25519Variant::try_from(p.variant) {
-            Ok(api::Ed25519Variant::Pure) => Ok(Scheme::Ed25519 { prehashed: false }),
-            Ok(api::Ed25519Variant::Ph) => Ok(Scheme::Ed25519 { prehashed: true }),
-            _ => Err(not_supported(format_args!("Ed25519 variant {}", p.variant))),
+        Algorithm::Ed25519 { variant } => match variant {
+            Ed25519Variant::Pure => Ok(Scheme::Ed25519 { prehashed: false }),
+            Ed25519Variant::Ph => Ok(Scheme::Ed25519 { prehashed: true }),
+            v => Err(not_supported(format_args!("Ed25519 variant {v:?}"))),
         },
-        Some(Algorithm::MlDsa(p)) => {
-            let level = match api::MlDsaParameterSet::try_from(p.parameter_set) {
-                Ok(api::MlDsaParameterSet::MlDsa44) => MlDsa::L44,
-                Ok(api::MlDsaParameterSet::MlDsa65) => MlDsa::L65,
-                Ok(api::MlDsaParameterSet::MlDsa87) => MlDsa::L87,
-                _ => return Err(not_supported(format_args!("ML-DSA parameter set {}", p.parameter_set))),
+        Algorithm::MlDsa { parameter_set, deterministic } => {
+            let level = match parameter_set {
+                MlDsaParameterSet::MlDsa44 => MlDsa::L44,
+                MlDsaParameterSet::MlDsa65 => MlDsa::L65,
+                MlDsaParameterSet::MlDsa87 => MlDsa::L87,
+                p => return Err(not_supported(format_args!("ML-DSA parameter set {p:?}"))),
             };
-            Ok(Scheme::MlDsa { level, deterministic: p.deterministic })
+            Ok(Scheme::MlDsa { level, deterministic })
         }
         _ => Err(not_supported("this algorithm for signing")),
     }
@@ -459,11 +461,8 @@ const fn der_max(n: usize) -> usize {
     content + if content < 128 { 2 } else { 3 }
 }
 
-fn no_output(encoding: &str) -> api::ProviderOutput {
-    api::ProviderOutput {
-        encoding: encoding.into(),
-        algorithm_output: Some(AlgorithmOutput::NoOutput(api::NoAlgorithmOutput {})),
-    }
+fn no_output(encoding: &str) -> ProviderOutput {
+    ProviderOutput { encoding: encoding.into(), output: AlgorithmOutput::None }
 }
 
 impl RustCrypto {
@@ -520,7 +519,7 @@ impl RustCrypto {
 }
 
 impl Signer for RustCrypto {
-    fn signature_len_bound(&self, algorithm: &api::AlgorithmDetails) -> Result<usize, Error> {
+    fn signature_len_bound(&self, algorithm: &Algorithm) -> Result<usize, Error> {
         Ok(match scheme(algorithm)? {
             Scheme::Ecdsa { curve: Curve::P256, .. } => der_max(32),
             Scheme::Ecdsa { curve: Curve::P384, .. } => der_max(48),
@@ -532,14 +531,14 @@ impl Signer for RustCrypto {
         })
     }
 
-    fn output_shape(&self, algorithm: &api::AlgorithmDetails) -> Result<api::ProviderOutput, Error> {
+    fn output_shape(&self, algorithm: &Algorithm) -> Result<ProviderOutput, Error> {
         Ok(match scheme(algorithm)? {
             Scheme::Ecdsa { .. } => no_output("der"),
             Scheme::Ed25519 { .. } | Scheme::MlDsa { .. } => no_output("raw"),
         })
     }
 
-    fn check_digest(&self, algorithm: &api::AlgorithmDetails, digest: &[u8], hash: HashAlgorithm) -> Result<(), Error> {
+    fn check_digest(&self, algorithm: &Algorithm, digest: &[u8], hash: HashAlgorithm) -> Result<(), Error> {
         let s = scheme(algorithm)?;
         check_entry(s, true)?;
         check_digest(s, digest, hash)
@@ -548,10 +547,10 @@ impl Signer for RustCrypto {
     fn sign(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         message: &[u8],
         c: &SignContext,
-    ) -> Result<(Vec<u8>, api::ProviderOutput), Error> {
+    ) -> Result<(Vec<u8>, ProviderOutput), Error> {
         let s = scheme(algorithm)?;
         check_entry(s, false)?;
         let ctx = context(s, c)?;
@@ -568,7 +567,7 @@ impl Signer for RustCrypto {
     fn verify(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         message: &[u8],
         signature: &[u8],
         c: &SignContext,
@@ -579,7 +578,7 @@ impl Signer for RustCrypto {
         on_stack(s, MlDsaOp::Verify, || self.verify_message(s, key, message, signature, ctx))
     }
 
-    fn public_key_encoding(&self, algorithm: &api::AlgorithmDetails) -> Result<Encoding, Error> {
+    fn public_key_encoding(&self, algorithm: &Algorithm) -> Result<Encoding, Error> {
         // What generate_key records as the public half.
         Ok(match scheme(algorithm)? {
             Scheme::Ecdsa { .. } | Scheme::Ed25519 { .. } => Encoding::SpkiDer,
@@ -590,7 +589,7 @@ impl Signer for RustCrypto {
     fn verify_with_public_key(
         &self,
         public_key: &[u8],
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         message: &[u8],
         signature: &[u8],
         c: &SignContext,
@@ -602,11 +601,11 @@ impl Signer for RustCrypto {
     fn sign_digest(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         digest: &[u8],
         hash: HashAlgorithm,
         c: &SignContext,
-    ) -> Result<(Vec<u8>, api::ProviderOutput), Error> {
+    ) -> Result<(Vec<u8>, ProviderOutput), Error> {
         self.check_digest(algorithm, digest, hash)?;
         let s = scheme(algorithm)?;
         let ctx = context(s, c)?;
@@ -627,7 +626,7 @@ impl Signer for RustCrypto {
     fn verify_digest(
         &self,
         key: StoredKey<'_>,
-        algorithm: &api::AlgorithmDetails,
+        algorithm: &Algorithm,
         digest: &[u8],
         hash: HashAlgorithm,
         signature: &[u8],
@@ -657,12 +656,12 @@ mod tests {
     use crate::domain::provider::GeneratedKey;
     use crate::domain::template::TemplateRegistry;
 
-    fn algorithm(id: &str) -> api::AlgorithmDetails {
+    fn algorithm(id: &str) -> Algorithm {
         let reg = InMemoryTemplateRegistry::standard();
-        reg.get(id).unwrap().info().algorithm.clone().unwrap()
+        reg.get(id).unwrap().algorithm().clone()
     }
 
-    fn key(id: &str) -> (GeneratedKey, api::AlgorithmDetails) {
+    fn key(id: &str) -> (GeneratedKey, Algorithm) {
         let a = algorithm(id);
         (RustCrypto.generate_key(&a).unwrap(), a)
     }
@@ -727,8 +726,8 @@ mod tests {
     #[cfg_attr(miri, ignore = "third-party signing is too slow under Miri")]
     fn ml_dsa_honours_the_deterministic_flag() {
         let (k, mut a) = key("ml-dsa-44");
-        if let Some(Algorithm::MlDsa(p)) = a.algorithm.as_mut() {
-            p.deterministic = true;
+        if let Algorithm::MlDsa { deterministic, .. } = &mut a {
+            *deterministic = true;
         }
         let one = RustCrypto.sign(k.as_stored(), &a, b"m", &SignContext::None).unwrap().0;
         assert_eq!(one, RustCrypto.sign(k.as_stored(), &a, b"m", &SignContext::None).unwrap().0);
@@ -738,8 +737,8 @@ mod tests {
     #[test]
     fn an_ecdsa_message_hash_weaker_than_the_curve_is_refused() {
         let mut a = algorithm("ecdsa-p384-sha384-der");
-        if let Some(Algorithm::Ecdsa(p)) = a.algorithm.as_mut() {
-            p.hash = HashAlgorithm::Sha256 as i32;
+        if let Algorithm::Ecdsa { hash, .. } = &mut a {
+            *hash = HashAlgorithm::Sha256;
         }
         assert_eq!(scheme(&a).unwrap_err().code(), Code::InvalidArgument);
     }
@@ -970,8 +969,8 @@ mod tests {
         use crate::secret::{Locking, SecretBytes};
         for id in ["ml-dsa-44", "ml-dsa-87"] {
             let (k, mut a) = key(id);
-            if let Some(Algorithm::MlDsa(p)) = a.algorithm.as_mut() {
-                p.deterministic = true;
+            if let Algorithm::MlDsa { deterministic, .. } = &mut a {
+                *deterministic = true;
             }
             let v = Version::new(
                 1,

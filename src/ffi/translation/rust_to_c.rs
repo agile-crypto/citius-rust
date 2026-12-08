@@ -2,13 +2,12 @@ use std::ffi::c_char;
 use std::ptr;
 use std::time::SystemTime;
 
-use crate::app::{Encoding, KeyMetadata, POLICY_FORMAT, Policy};
+use crate::app::{Encoding, KeyMetadata, POLICY_FORMAT, Policy, SecurityGuarantees};
 use crate::bindings::*;
-use crate::domain::core::{Scope, ScopeKind, ScopeSpecification, SecurityProperties};
+use crate::domain::core::{ImplementationProperties, Scope, ScopeKind, ScopeSpecification, SecurityProperties};
 use crate::ffi::error::FfiError;
-use crate::proto::api;
 
-use super::{c_guarantees, c_template_info, strs};
+use super::{DescribedTemplate, c_guarantees, c_template_info, strs};
 use crate::ffi::versioned;
 
 /// Lays out a record's variable-length data (strings, byte strings, arrays)
@@ -200,11 +199,27 @@ pub fn c_no_timestamp() -> agc_timestamp {
     agc_timestamp { seconds: 0, nanos: 0, present: 0 }
 }
 
-/// A time as the C API's optional timestamp.
+/// A time as the C API's optional timestamp: seconds since 1970, rounded
+/// down, and the nanoseconds after them (0-999,999,999), as protobuf's
+/// `Timestamp` has it; a time before 1970 has negative seconds.
 pub fn c_timestamp(t: SystemTime) -> agc_timestamp {
-    // Times before 1970 do not occur here (they come from the system clock).
-    let d = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    agc_timestamp { seconds: i64::try_from(d.as_secs()).unwrap_or(i64::MAX), nanos: d.subsec_nanos() as i32, present: 1 }
+    let (seconds, nanos) = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let s = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+            match d.subsec_nanos() {
+                0 => (-s, 0),
+                n => (-s - 1, 1_000_000_000 - n),
+            }
+        }
+    };
+    agc_timestamp { seconds, nanos: nanos as i32, present: 1 }
+}
+
+/// An optional time as the C API's optional timestamp.
+pub fn c_opt_timestamp(t: Option<SystemTime>) -> agc_timestamp {
+    t.map_or_else(c_no_timestamp, c_timestamp)
 }
 
 /// The C value of a domain scope kind.
@@ -299,7 +314,7 @@ pub fn c_key_format(e: Encoding) -> agc_key_format {
 
 /// The C summary of a provider's implementation properties; the language
 /// string goes into storage.
-pub fn c_impl_props(i: &api::ImplementationProperties, p: &mut Packer) -> agc_impl_props {
+pub fn c_impl_props(i: &ImplementationProperties, p: &mut Packer) -> agc_impl_props {
     let fips = i.fips_140.as_ref();
     let certified = fips.filter(|f| f.certified);
     let audits: Vec<agc_audit_report> = i
@@ -307,7 +322,7 @@ pub fn c_impl_props(i: &api::ImplementationProperties, p: &mut Packer) -> agc_im
         .iter()
         .map(|a| agc_audit_report {
             auditor: p.str(&a.auditor),
-            report_date: c_proto_timestamp(a.report_date.as_ref()),
+            report_date: c_opt_timestamp(a.report_date),
             report_id: p.str(&a.report_id),
             scope: p.str(&a.scope),
             findings_summary: p.str(&a.findings_summary),
@@ -321,8 +336,8 @@ pub fn c_impl_props(i: &api::ImplementationProperties, p: &mut Packer) -> agc_im
         fips_level: certified.map_or(0, |f| f.level as u32),
         fips_certificate_number: p.str(fips.map_or("", |f| &f.certificate_number)),
         fips_module_name: p.str(fips.map_or("", |f| &f.module_name)),
-        fips_validation_date: c_proto_timestamp(fips.and_then(|f| f.validation_date.as_ref())),
-        fips_expiration_date: c_proto_timestamp(fips.and_then(|f| f.expiration_date.as_ref())),
+        fips_validation_date: c_opt_timestamp(fips.and_then(|f| f.validation_date)),
+        fips_expiration_date: c_opt_timestamp(fips.and_then(|f| f.expiration_date)),
         common_criteria_certified: c_tribool(i.common_criteria_certified),
         audits: p.array(&audits),
         audits_count: audits.len(),
@@ -340,11 +355,6 @@ pub fn c_impl_props(i: &api::ImplementationProperties, p: &mut Packer) -> agc_im
         unpatched_cves_count,
         additional: p.kv_list(i.additional.iter()),
     }
-}
-
-/// A protobuf timestamp as the C API's optional timestamp.
-pub fn c_proto_timestamp(t: Option<&pbjson_types::Timestamp>) -> agc_timestamp {
-    t.map_or_else(c_no_timestamp, |t| agc_timestamp { seconds: t.seconds, nanos: t.nanos, present: 1 })
 }
 
 /// The C record of a key version, its variable-length data in storage.
@@ -382,8 +392,8 @@ pub fn c_key_info(k: &KeyMetadata, p: &mut Packer) -> agc_key_info {
 /// CreateKey's security guarantees (agc_key_info_response).
 #[derive(Debug, Default)]
 pub struct KeyExtras {
-    pub template: Option<api::TemplateInfo>,
-    pub guarantees: Option<api::SecurityGuarantees>,
+    pub template: Option<DescribedTemplate>,
+    pub guarantees: Option<SecurityGuarantees>,
 }
 
 /// The records of a key response, laid out in its one region.
@@ -516,12 +526,12 @@ mod tests {
             scope_spec: spec,
             extractable: true,
             public_key: Some((vec![0xAB; 44], Encoding::SpkiDer)),
-            implementation: api::ImplementationProperties {
+            implementation: ImplementationProperties {
                 implementation_language: "rust".into(),
                 memory_safe_language: Some(true),
                 ..Default::default()
             },
-            origin: api::KeyOrigin::Generated,
+            origin: crate::domain::core::KeyOrigin::Generated,
         }
     }
 
@@ -566,19 +576,20 @@ mod tests {
     }
 
     #[test]
-    fn implementation_properties_carry_every_proto_field() {
-        let ts = |seconds| Some(pbjson_types::Timestamp { seconds, nanos: 0 });
-        let i = api::ImplementationProperties {
-            fips_140: Some(api::Fips140Certification {
+    fn implementation_properties_carry_every_field() {
+        use crate::domain::core::{AuditReport, Fips140Certification};
+        let ts = |seconds| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+        let i = ImplementationProperties {
+            fips_140: Some(Fips140Certification {
                 certified: true,
-                level: api::Fips140Level::Fips140Level3 as i32,
+                level: 3,
                 certificate_number: "4282".into(),
                 module_name: "hsm-module".into(),
                 validation_date: ts(100),
                 expiration_date: None,
             }),
             common_criteria_certified: Some(false),
-            audits: vec![api::AuditReport {
+            audits: vec![AuditReport {
                 auditor: "lab".into(),
                 report_date: ts(7),
                 report_id: "r-1".into(),
@@ -622,11 +633,20 @@ mod tests {
     }
 
     #[test]
+    fn times_before_1970_round_down_as_protobuf_does() {
+        use std::time::Duration;
+        let at = |t: agc_timestamp| (t.seconds, t.nanos, t.present);
+        assert_eq!(at(c_timestamp(SystemTime::UNIX_EPOCH - Duration::from_secs(5))), (-5, 0, 1));
+        assert_eq!(at(c_timestamp(SystemTime::UNIX_EPOCH - Duration::new(1, 250_000_000))), (-2, 750_000_000, 1));
+        assert_eq!(at(c_opt_timestamp(None)), (0, 0, 0));
+    }
+
+    #[test]
     fn unset_implementation_properties_are_empty_not_null() {
         let mut storage = [0u8; 64];
         let mut used = 0;
         let c = pack(agc_buf { data: storage.as_mut_ptr(), cap: storage.len() }, &mut used, |p| {
-            c_impl_props(&api::ImplementationProperties::default(), p)
+            c_impl_props(&ImplementationProperties::default(), p)
         })
         .unwrap();
         assert_eq!((read(c.verification_framework), read(c.fips_certificate_number)), ("", ""));

@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::domain::core::{Code, Error, ProviderRequirements, Scope, ScopeSpecification, TemplateStatus};
+use crate::domain::core::{
+    Code, CryptoOperation, Error, ImplementationProperties, ProviderRequirements, Scope, ScopeSpecification,
+    TemplateStatus,
+};
 use crate::domain::provider::{Backend, Candidate, ProviderDescription, ProviderRegistry};
-use crate::domain::template::{Template, TemplateRegistry};
-use crate::proto::api;
+use crate::domain::template::{SecurityGuarantees, Template, TemplateRegistry};
 
 const OP: &str = "Discovery";
 
@@ -63,7 +65,7 @@ impl ProviderView {
 pub struct InstanceView {
     pub instance_id: String,
     pub provider_id: String,
-    pub implementation: api::ImplementationProperties,
+    pub implementation: ImplementationProperties,
 }
 
 impl InstanceView {
@@ -81,13 +83,13 @@ impl InstanceView {
 pub struct ScopeView {
     pub scope: Scope,
     pub name: &'static str,
-    pub supported_operations: Vec<api::CryptoOperation>,
+    pub supported_operations: Vec<CryptoOperation>,
 }
 
 /// One instance MatchProviders returns.
 pub struct Match {
     pub instance: InstanceView,
-    pub resolved_implementation: api::ImplementationProperties,
+    pub resolved_implementation: ImplementationProperties,
     pub score: i32,
 }
 
@@ -102,33 +104,33 @@ impl Discovery {
 
     /// Ordered by id. Without filters every template is returned, whatever
     /// its status (Go: ListTemplates).
-    pub fn list_templates(&self, f: &TemplateFilter) -> Vec<api::TemplateInfo> {
+    pub fn list_templates(&self, f: &TemplateFilter) -> Vec<Template> {
         let mut out: Vec<&Template> = self
             .templates
             .list()
             .into_iter()
             .filter(|t| f.allowed_statuses.is_empty() || f.allowed_statuses.contains(&t.status()))
-            .filter(|t| f.required_standards.iter().all(|s| t.info().standards.contains(s)))
+            .filter(|t| f.required_standards.iter().all(|s| t.standards().contains(s)))
             .filter(|t| f.scope_spec.as_ref().is_none_or(|want| t.matches(want)))
             .collect();
         out.sort_by(|a, b| a.id().cmp(b.id()));
-        out.into_iter().map(|t| t.info().clone()).collect()
+        out.into_iter().cloned().collect()
     }
 
-    pub fn get_template(&self, id: &str) -> Result<api::TemplateInfo, Error> {
+    pub fn get_template(&self, id: &str) -> Result<Template, Error> {
         if id.is_empty() {
             return Err(Error::new(Code::InvalidArgument, OP, "template_id is required"));
         }
         self.templates
             .get(id)
-            .map(|t| t.info().clone())
+            .cloned()
             .ok_or_else(|| Error::new(Code::TemplateNotFound, OP, format!("template not found: {id}")))
     }
 
     /// What template `id` guarantees for `scope` (CreateKeyResponse's
     /// security_guarantees; see `Template::security_guarantees_for`). None
     /// when it declares none, or is not in the catalog.
-    pub fn security_guarantees(&self, id: &str, scope: &Scope) -> Option<api::SecurityGuarantees> {
+    pub fn security_guarantees(&self, id: &str, scope: &Scope) -> Option<SecurityGuarantees> {
         self.templates.get(id)?.security_guarantees_for(scope).cloned()
     }
 
@@ -136,7 +138,7 @@ impl Discovery {
     /// operations offered under it, sorted (Go: ListScopes). A scope no
     /// template offers cannot serve a key, so it is left out.
     pub fn list_scopes(&self) -> Vec<ScopeView> {
-        let mut offered: BTreeMap<usize, Vec<api::CryptoOperation>> = BTreeMap::new();
+        let mut offered: BTreeMap<usize, Vec<CryptoOperation>> = BTreeMap::new();
         for t in self.templates.list() {
             for c in t.capabilities() {
                 let Some(i) = Scope::ALL.iter().position(|s| *s == c.spec.scope) else { continue };
@@ -266,7 +268,7 @@ mod tests {
         let d = discovery(vec![]);
         let all = d.list_templates(&TemplateFilter::default());
         assert_eq!(all.len(), 72, "every catalog template, whatever its status");
-        assert!(all.windows(2).all(|w| w[0].template_id < w[1].template_id), "ordered by id");
+        assert!(all.windows(2).all(|w| w[0].id() < w[1].id()), "ordered by id");
 
         // The catalog has 64 ACTIVE and 8 ACCEPTABLE templates.
         let acceptable = d.list_templates(&TemplateFilter {
@@ -274,7 +276,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(acceptable.len(), 8);
-        assert!(acceptable.iter().all(|t| t.status == TemplateStatus::Acceptable as i32));
+        assert!(acceptable.iter().all(|t| t.status() == TemplateStatus::Acceptable));
         let none = d.list_templates(&TemplateFilter {
             allowed_statuses: vec![TemplateStatus::Deprecated],
             ..Default::default()
@@ -283,21 +285,21 @@ mod tests {
 
         let rfc8032 =
             d.list_templates(&TemplateFilter { required_standards: vec!["RFC 8032".into()], ..Default::default() });
-        assert!(rfc8032.iter().any(|t| t.template_id == "ed25519"));
-        assert!(rfc8032.iter().all(|t| t.standards.contains(&"RFC 8032".to_owned())));
+        assert!(rfc8032.iter().any(|t| t.id() == "ed25519"));
+        assert!(rfc8032.iter().all(|t| t.standards().contains(&"RFC 8032".to_owned())));
 
         let prehashed = d.list_templates(&TemplateFilter {
             scope_spec: Some(ScopeSpecification::any_of(Scope::Signature(SignatureScope::Prehashed))),
             ..Default::default()
         });
-        assert!(prehashed.iter().any(|t| t.template_id == "ed25519ph"));
-        assert!(!prehashed.iter().any(|t| t.template_id == "ed25519"));
+        assert!(prehashed.iter().any(|t| t.id() == "ed25519ph"));
+        assert!(!prehashed.iter().any(|t| t.id() == "ed25519"));
     }
 
     #[test]
     fn get_template_errors_like_go() {
         let d = discovery(vec![]);
-        assert_eq!(d.get_template("ed25519").unwrap().template_id, "ed25519");
+        assert_eq!(d.get_template("ed25519").unwrap().id(), "ed25519");
         assert_eq!(d.get_template("").unwrap_err().code(), Code::InvalidArgument);
         assert_eq!(d.get_template("nope").unwrap_err().code(), Code::TemplateNotFound);
     }
@@ -311,7 +313,7 @@ mod tests {
         assert!(order.windows(2).all(|w| w[0] < w[1]), "Go's order: {names:?}");
         assert!(names.contains(&"signature_prehashed") && names.contains(&"aead_standard"));
         let sig = scopes.iter().find(|s| s.name == "signature_standard").unwrap();
-        assert_eq!(sig.supported_operations, vec![api::CryptoOperation::Sign, api::CryptoOperation::Verify]);
+        assert_eq!(sig.supported_operations, vec![CryptoOperation::Sign, CryptoOperation::Verify]);
         assert!(scopes.iter().all(|s| s.supported_operations.windows(2).all(|w| (w[0] as i32) < (w[1] as i32))));
     }
 

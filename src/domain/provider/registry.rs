@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use super::Backend;
-use crate::domain::core::{Code, Error, ProviderRequirements};
-use crate::proto::api;
+use crate::domain::core::{Code, Error, ImplementationProperties, ProviderRequirements};
 
 /// What a key needs from its provider (Go: `provider.Requirements`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +16,7 @@ pub struct Requirements {
 
 /// The requirements a provider's implementation does not meet, by their
 /// policy-document names (Go: `provider.Unmet`).
-pub fn unmet(props: &api::ImplementationProperties, required: &ProviderRequirements) -> Vec<&'static str> {
+pub fn unmet(props: &ImplementationProperties, required: &ProviderRequirements) -> Vec<&'static str> {
     let fips_certified = props.fips_140.as_ref().is_some_and(|f| f.certified);
     let fips_level = props.fips_140.as_ref().filter(|f| f.certified).map_or(0, |f| f.level);
     let yes = |b: Option<bool>| b == Some(true);
@@ -46,7 +45,7 @@ pub fn unmet(props: &api::ImplementationProperties, required: &ProviderRequireme
 pub struct Candidate {
     pub backend: Arc<dyn Backend>,
     /// The properties the judgement used.
-    pub implementation: api::ImplementationProperties,
+    pub implementation: ImplementationProperties,
     /// Whether it serves the template; true for every provider when no
     /// template is given.
     pub advertises: bool,
@@ -170,6 +169,7 @@ impl ProviderRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::core::Fips140Certification;
     use crate::domain::provider::testing::FakeProvider;
 
     fn registry(providers: Vec<FakeProvider>) -> ProviderRegistry {
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn unmet_follows_go() {
-        let mut props = api::ImplementationProperties::default();
+        let mut props = ImplementationProperties::default();
         let all = ProviderRequirements {
             fips_140_certified: true,
             min_fips_140_level: 2,
@@ -262,13 +262,13 @@ mod tests {
             ..NONE
         };
         assert_eq!(unmet(&props, &all), ["fips_140_certified", "min_fips_level", "no_known_cve", "approved_generation"]);
-        props.fips_140 = Some(api::Fips140Certification { certified: true, level: 3, ..Default::default() });
+        props.fips_140 = Some(Fips140Certification { certified: true, level: 3, ..Default::default() });
         props.no_known_cve = Some(true);
         assert!(unmet(&props, &all).is_empty());
         props.unpatched_cves = vec!["CVE-1".into()];
         assert_eq!(unmet(&props, &all), ["no_known_cve"]);
         // A level without certification counts for nothing.
-        props.fips_140 = Some(api::Fips140Certification { certified: false, level: 4, ..Default::default() });
+        props.fips_140 = Some(Fips140Certification { certified: false, level: 4, ..Default::default() });
         assert!(unmet(&props, &ProviderRequirements { min_fips_140_level: 1, ..NONE }).contains(&"min_fips_level"));
     }
 }

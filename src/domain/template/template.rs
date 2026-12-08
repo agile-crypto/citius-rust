@@ -1,69 +1,108 @@
-use crate::domain::core::{Code, Error, Scope, ScopeSpecification, SecurityProperties, SignatureScope, TemplateStatus};
-use crate::proto::api;
+use crate::domain::core::{
+    Algorithm, Code, CryptoOperation, Error, Scope, ScopeSpecification, SecurityProperties, SignatureScope,
+    TemplateStatus,
+};
+
+use super::SecurityGuarantees;
 
 /// An algorithm template: a fully specified algorithm, the scopes it serves
 /// and the operations it allows in each. Immutable reference data.
 ///
-/// Wraps the API's `TemplateInfo`, as Go's `template.Template` does: the
-/// algorithm details are deeply nested and only providers interpret them.
-/// Unlike Go, the scoped capabilities are parsed once, when the template is
-/// created, so a malformed catalog fails at load time and not on a request.
+/// The model's view of a catalog entry (Go's `template.Template` wraps the
+/// API's `TemplateInfo`): what selection, policy and providers read. What
+/// the C API reports about a template beyond that (display name,
+/// description, CycloneDX properties, every algorithm parameter) stays with
+/// the catalog loader. The scoped capabilities are checked once, when the
+/// template is created, so a malformed catalog fails at load time and not
+/// on a request.
 #[derive(Debug, Clone)]
 pub struct Template {
-    info: api::TemplateInfo,
+    id: String,
+    status: TemplateStatus,
+    algorithm: Algorithm,
     capabilities: Vec<Capability>,
+    security_guarantees: Option<SecurityGuarantees>,
+    standards: Vec<String>,
+    key_material_family: String,
 }
 
-/// One scope a template serves, and the operations it allows there.
+/// One scope a template serves, the operations it allows there, and what
+/// it guarantees there if that differs from the template's own guarantees.
 #[derive(Debug, Clone)]
 pub struct Capability {
     pub spec: ScopeSpecification,
-    pub operations: Vec<api::CryptoOperation>,
+    pub operations: Vec<CryptoOperation>,
+    pub security_guarantees: Option<SecurityGuarantees>,
+}
+
+/// What a template is made from (a catalog entry, or a test).
+#[derive(Debug, Clone)]
+pub struct TemplateParts {
+    pub id: String,
+    pub status: TemplateStatus,
+    pub algorithm: Algorithm,
+    pub capabilities: Vec<Capability>,
+    /// The guarantees of every scope that declares none of its own.
+    pub security_guarantees: Option<SecurityGuarantees>,
+    /// The standards the template conforms to ("FIPS 186-5", ...).
+    pub standards: Vec<String>,
+    /// The family its key material belongs to ("AES", "ECDSA"); empty if
+    /// the material may never serve another template.
+    pub key_material_family: String,
 }
 
 impl Template {
-    pub fn new(info: api::TemplateInfo) -> Result<Self, Error> {
+    pub fn new(p: TemplateParts) -> Result<Self, Error> {
         const OP: &str = "Template::new";
-        let id = info.template_id.clone();
-        let invalid = |msg: String| Error::new(Code::InvalidArgument, OP, format!("template {id:?}: {msg}"));
-        if info.template_id.is_empty() {
+        let invalid = |msg: String| Error::new(Code::InvalidArgument, OP, format!("template {:?}: {msg}", p.id));
+        if p.id.is_empty() {
             return Err(invalid("template_id is empty".into()));
         }
-        if info.algorithm.is_none() {
-            return Err(invalid("no algorithm".into()));
-        }
-        if info.scoped_capabilities.is_empty() {
+        if p.capabilities.is_empty() {
             return Err(invalid("no scoped capabilities".into()));
         }
-        TemplateStatus::try_from(info.status).map_err(|_| invalid(format!("unknown status {}", info.status)))?;
-        let capabilities = info
-            .scoped_capabilities
-            .iter()
-            .map(|c| {
-                let scope = c.scope.as_ref().ok_or_else(|| invalid("a scoped capability has no scope".into()))?;
-                let spec = ScopeSpecification::from_proto(scope).map_err(|e| invalid(e.message().to_owned()))?;
-                let operations = c
-                    .operations
-                    .iter()
-                    .map(|&o| api::CryptoOperation::try_from(o).map_err(|_| invalid(format!("unknown operation {o}"))))
-                    .collect::<Result<_, _>>()?;
-                // Go's catalog rule (ValidateAcceptedDigestHashes): a
-                // prehashed scope says which digest hashes it accepts.
-                if is_prehashed(spec.scope) && spec.properties.accepted_digest_hashes.is_empty() {
-                    return Err(invalid(format!("prehashed scope {:?} must list accepted_digest_hashes", spec.scope)));
-                }
-                Ok(Capability { spec, operations })
-            })
-            .collect::<Result<_, Error>>()?;
-        Ok(Template { info, capabilities })
+        for c in &p.capabilities {
+            // Go's catalog rule (ValidateAcceptedDigestHashes): a
+            // prehashed scope says which digest hashes it accepts.
+            if is_prehashed(c.spec.scope) && c.spec.properties.accepted_digest_hashes.is_empty() {
+                return Err(invalid(format!("prehashed scope {:?} must list accepted_digest_hashes", c.spec.scope)));
+            }
+        }
+        Ok(Template {
+            id: p.id,
+            status: p.status,
+            algorithm: p.algorithm,
+            capabilities: p.capabilities,
+            security_guarantees: p.security_guarantees,
+            standards: p.standards,
+            key_material_family: p.key_material_family,
+        })
     }
 
     pub fn id(&self) -> &str {
-        &self.info.template_id
+        &self.id
     }
 
     pub fn status(&self) -> TemplateStatus {
-        TemplateStatus::try_from(self.info.status).expect("checked in new")
+        self.status
+    }
+
+    pub fn algorithm(&self) -> &Algorithm {
+        &self.algorithm
+    }
+
+    pub fn standards(&self) -> &[String] {
+        &self.standards
+    }
+
+    pub fn key_material_family(&self) -> &str {
+        &self.key_material_family
+    }
+
+    /// The template's own guarantees: those of every scope that declares
+    /// none of its own.
+    pub fn security_guarantees(&self) -> Option<&SecurityGuarantees> {
+        self.security_guarantees.as_ref()
     }
 
     /// Whether intent-based selection may pick this template. Deprecated,
@@ -131,7 +170,7 @@ impl Template {
     }
 
     /// Whether the template allows `operation` in `scope` (Go: SupportsOperation).
-    pub fn supports_operation(&self, scope: &Scope, operation: api::CryptoOperation) -> bool {
+    pub fn supports_operation(&self, scope: &Scope, operation: CryptoOperation) -> bool {
         self.capabilities.iter().any(|c| &c.spec.scope == scope && c.operations.contains(&operation))
     }
 
@@ -140,14 +179,9 @@ impl Template {
     /// scope declares, or else the template's own, the fallback the proto
     /// defines. None when neither declares any, or when the template does not
     /// serve the scope.
-    pub fn security_guarantees_for(&self, scope: &Scope) -> Option<&api::SecurityGuarantees> {
-        // `capabilities` is parsed from `info.scoped_capabilities`, one for one.
-        let i = self.capabilities.iter().position(|c| &c.spec.scope == scope)?;
-        self.info.scoped_capabilities[i].security_guarantees.as_ref().or(self.info.security_guarantees.as_ref())
-    }
-
-    pub fn info(&self) -> &api::TemplateInfo {
-        &self.info
+    pub fn security_guarantees_for(&self, scope: &Scope) -> Option<&SecurityGuarantees> {
+        let c = self.capabilities.iter().find(|c| &c.spec.scope == scope)?;
+        c.security_guarantees.as_ref().or(self.security_guarantees.as_ref())
     }
 }
 
@@ -176,47 +210,51 @@ pub fn is_prehashed(scope: Scope) -> bool {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use crate::proto::api::{scope_specification::ScopeSpec, AeadScopeSpec, SignatureScopeSpec};
+
+    /// The parts of a minimal valid template serving `scope`, for tests.
+    pub fn parts(id: &str, scope: Scope, status: TemplateStatus) -> TemplateParts {
+        TemplateParts {
+            id: id.into(),
+            status,
+            algorithm: Algorithm::Other("test"),
+            capabilities: vec![Capability {
+                spec: ScopeSpecification::any_of(scope),
+                operations: vec![CryptoOperation::Sign],
+                security_guarantees: None,
+            }],
+            security_guarantees: None,
+            standards: Vec::new(),
+            key_material_family: String::new(),
+        }
+    }
 
     /// A minimal valid template serving `scope`, for tests.
     pub fn template(id: &str, scope: Scope, status: TemplateStatus) -> Template {
-        let spec = match scope {
-            Scope::Signature(s) => ScopeSpec::Signature(SignatureScopeSpec { scope: s as i32, ..Default::default() }),
-            Scope::Aead(s) => ScopeSpec::Aead(AeadScopeSpec { scope: s as i32, ..Default::default() }),
-            other => panic!("test helper does not build {other:?}"),
-        };
-        Template::new(api::TemplateInfo {
-            template_id: id.into(),
-            scoped_capabilities: vec![api::ScopedCapabilities {
-                scope: Some(api::ScopeSpecification { scope_spec: Some(spec) }),
-                operations: vec![api::CryptoOperation::Sign as i32],
-                ..Default::default()
-            }],
-            algorithm: Some(Default::default()),
-            status: status as i32,
-            ..Default::default()
-        })
-        .unwrap()
+        Template::new(parts(id, scope, status)).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::template;
+    use super::testing::{parts, template};
     use super::*;
-    use crate::domain::core::{SignatureScope, TemplateStatus};
+    use crate::domain::core::{HashAlgorithm, SignatureScope, TemplateStatus};
+    use crate::domain::template::FormalSecurityNotions;
 
     #[test]
     fn invalid_templates_are_rejected_at_creation() {
-        let base = template("t", Scope::Signature(SignatureScope::Standard), TemplateStatus::Active).info().clone();
+        let base = parts("t", Scope::Signature(SignatureScope::Standard), TemplateStatus::Active);
+        let prehashed = parts("t", Scope::Signature(SignatureScope::Prehashed), TemplateStatus::Active);
         for broken in [
-            api::TemplateInfo { template_id: String::new(), ..base.clone() },
-            api::TemplateInfo { algorithm: None, ..base.clone() },
-            api::TemplateInfo { scoped_capabilities: vec![], ..base.clone() },
-            api::TemplateInfo { status: 99, ..base.clone() },
+            TemplateParts { id: String::new(), ..base.clone() },
+            TemplateParts { capabilities: vec![], ..base.clone() },
+            prehashed.clone(),
         ] {
             assert_eq!(Template::new(broken).unwrap_err().code(), Code::InvalidArgument);
         }
+        let mut listed = prehashed;
+        listed.capabilities[0].spec.properties.accepted_digest_hashes = vec![HashAlgorithm::Sha256];
+        assert!(Template::new(listed).is_ok(), "a prehashed scope that lists its digest hashes");
     }
 
     #[test]
@@ -230,21 +268,21 @@ mod tests {
     #[test]
     fn security_guarantees_are_the_scope_s_else_the_template_s() {
         let standard = Scope::Signature(SignatureScope::Standard);
-        let claim = |euf| api::SecurityGuarantees {
-            formal: Some(api::FormalSecurityNotions { euf_cma: Some(euf), ..Default::default() }),
+        let claim = |euf| SecurityGuarantees {
+            formal: Some(FormalSecurityNotions { euf_cma: Some(euf), ..Default::default() }),
             ..Default::default()
         };
-        let mut info = template("t", standard, TemplateStatus::Active).info().clone();
-        let t = Template::new(info.clone()).unwrap();
+        let mut p = parts("t", standard, TemplateStatus::Active);
+        let t = Template::new(p.clone()).unwrap();
         assert_eq!(t.security_guarantees_for(&standard), None, "neither declares any");
 
-        info.security_guarantees = Some(claim(false));
-        let t = Template::new(info.clone()).unwrap();
+        p.security_guarantees = Some(claim(false));
+        let t = Template::new(p.clone()).unwrap();
         assert_eq!(t.security_guarantees_for(&standard), Some(&claim(false)), "the template's own");
         assert_eq!(t.security_guarantees_for(&Scope::Signature(SignatureScope::Prehashed)), None, "scope not served");
 
-        info.scoped_capabilities[0].security_guarantees = Some(claim(true));
-        let t = Template::new(info).unwrap();
+        p.capabilities[0].security_guarantees = Some(claim(true));
+        let t = Template::new(p).unwrap();
         assert_eq!(t.security_guarantees_for(&standard), Some(&claim(true)), "the scope's override the template's");
     }
 
@@ -252,8 +290,8 @@ mod tests {
     fn supports_only_declared_operations_in_declared_scopes() {
         let t = template("t", Scope::Signature(SignatureScope::Standard), TemplateStatus::Active);
         let standard = Scope::Signature(SignatureScope::Standard);
-        assert!(t.supports_operation(&standard, api::CryptoOperation::Sign));
-        assert!(!t.supports_operation(&standard, api::CryptoOperation::Verify));
-        assert!(!t.supports_operation(&Scope::Signature(SignatureScope::Prehashed), api::CryptoOperation::Sign));
+        assert!(t.supports_operation(&standard, CryptoOperation::Sign));
+        assert!(!t.supports_operation(&standard, CryptoOperation::Verify));
+        assert!(!t.supports_operation(&Scope::Signature(SignatureScope::Prehashed), CryptoOperation::Sign));
     }
 }

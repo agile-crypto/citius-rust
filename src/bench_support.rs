@@ -13,12 +13,13 @@ use crate::app::{
     CryptoOrchestrator, DecryptRequest, EncryptRequest, Encrypted, KeyOrchestrator, SignInput, SignRequest,
     VerifyRequest,
 };
-use crate::domain::core::{Error, KeyCreationSpec, ProviderRequirements, Scope, ScopeSpecification};
+use crate::domain::core::{
+    Algorithm, Error, HashAlgorithm, KeyCreationSpec, ProviderOutput, ProviderRequirements, Scope, ScopeSpecification,
+};
 use crate::wire::metadata::{self, MetadataEncoding};
 use crate::domain::policy::{Enforcer, Manager};
 use crate::domain::provider::{Backend, Cipher, EncryptParams, GeneratedKey, ProviderRegistry, SignContext, Signer};
 use crate::domain::template::TemplateRegistry;
-use crate::proto::api;
 
 const KEY: &str = "k";
 
@@ -43,12 +44,12 @@ pub enum DigestHash {
     Sha512,
 }
 
-impl From<DigestHash> for api::HashAlgorithm {
+impl From<DigestHash> for HashAlgorithm {
     fn from(h: DigestHash) -> Self {
         match h {
-            DigestHash::Sha256 => api::HashAlgorithm::Sha256,
-            DigestHash::Sha384 => api::HashAlgorithm::Sha384,
-            DigestHash::Sha512 => api::HashAlgorithm::Sha512,
+            DigestHash::Sha256 => HashAlgorithm::Sha256,
+            DigestHash::Sha384 => HashAlgorithm::Sha384,
+            DigestHash::Sha512 => HashAlgorithm::Sha512,
         }
     }
 }
@@ -69,9 +70,9 @@ impl From<Encoding> for MetadataEncoding {
     }
 }
 
-fn algorithm(template: &str) -> api::AlgorithmDetails {
+fn algorithm(template: &str) -> Algorithm {
     let reg = InMemoryTemplateRegistry::standard();
-    reg.get(template).expect("a standard template").info().algorithm.clone().expect("templates have an algorithm")
+    reg.get(template).expect("a standard template").algorithm().clone()
 }
 
 /// An in-memory context with one key named "k" made from `template`.
@@ -105,7 +106,7 @@ pub struct SignBench {
     /// What a key version keeps (its public key), so L1 measures the path
     /// the library takes.
     cache: ProviderState,
-    algorithm: api::AlgorithmDetails,
+    algorithm: Algorithm,
     crypto: CryptoOrchestrator,
 }
 
@@ -222,14 +223,14 @@ impl SignBench {
 pub struct CipherBench {
     key: GeneratedKey,
     cache: ProviderState,
-    algorithm: api::AlgorithmDetails,
+    algorithm: Algorithm,
     crypto: CryptoOrchestrator,
     aead: bool,
 }
 
 /// A ciphertext and what decrypting it needs, made by `CipherBench::sealed`.
 pub struct Sealed {
-    l1: (Vec<u8>, api::ProviderOutput),
+    l1: (Vec<u8>, ProviderOutput),
     l2: Encrypted,
 }
 

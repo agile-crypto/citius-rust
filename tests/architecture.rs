@@ -2,10 +2,13 @@
 //! source. With a single crate the compiler cannot enforce them, so this test
 //! does what Go's package system and import graph do for citius-core:
 //!
-//! - a domain uses `domain::core`, itself, and the generated API types
-//!   (`proto`, the shared vocabulary Go's core gets from citius-api-go);
+//! - a domain uses `domain::core` and itself; the model's types are its own,
+//!   never the generated API types (`proto`);
 //! - `domain::core` uses nothing outside itself;
 //! - nothing below `ffi` knows the C types (`bindings`) or `ffi`;
+//! - the generated API types (`proto`) stay at the edges: `wire`, `ffi`,
+//!   and of the adapters only the catalog loader, which reads the catalog's
+//!   protobuf JSON, and the Go interop test;
 //! - `adapters` implement domain interfaces and know nothing of `app` or
 //!   `ffi`;
 //! - `ffi` reaches domains and adapters only through `app`, except for its
@@ -135,26 +138,26 @@ fn is_below(path: &str, module: &str) -> bool {
 fn domains_use_only_core_and_themselves() {
     check("domain", |file, path| {
         let own = format!("crate::domain::{}", domain_of(file));
-        is_below(path, "crate::domain::core")
-            || is_below(path, &own)
-            || is_below(path, "crate::proto")
-            || is_below(path, "crate::secret")
+        is_below(path, "crate::domain::core") || is_below(path, &own) || is_below(path, "crate::secret")
     });
 }
 
 #[test]
 fn application_layer_does_not_know_c() {
     check("app", |_, path| {
-        !is_below(path, "crate::bindings") && !is_below(path, "crate::ffi")
+        !is_below(path, "crate::bindings") && !is_below(path, "crate::ffi") && !is_below(path, "crate::proto")
     });
 }
 
 #[test]
 fn adapters_depend_on_domains_only() {
-    check("adapters", |_, path| {
+    // The catalog loader turns the catalog's protobuf JSON into the model;
+    // the Go interop test exchanges the API's protobuf messages with Go.
+    const READS_PROTO: [&str; 2] = ["adapters/storage/catalog.rs", "adapters/providers/interop.rs"];
+    check("adapters", |file, path| {
         is_below(path, "crate::domain")
             || is_below(path, "crate::adapters")
-            || is_below(path, "crate::proto")
+            || (is_below(path, "crate::proto") && READS_PROTO.contains(&file))
             || is_below(path, "crate::secret")
             || is_below(path, "crate::stack")
             || is_below(path, "crate::wire")
@@ -167,6 +170,9 @@ fn the_checker_sees_violations() {
     let paths = paths_in("ffi");
     assert!(paths.iter().any(|(_, p)| is_below(p, "crate::bindings")), "expected ffi to use bindings");
     assert!(paths.iter().any(|(_, p)| p == "crate::domain::core::ScopeKind"), "expected a nested use path");
+    let adapters = paths_in("adapters");
+    let reads_proto = |f: &str| adapters.iter().any(|(file, p)| file == f && is_below(p, "crate::proto"));
+    assert!(reads_proto("adapters/storage/catalog.rs"), "expected the catalog loader to read the API types");
 }
 
 #[test]

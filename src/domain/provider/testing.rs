@@ -6,14 +6,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroizing;
 
 use super::{Backend, Capability, Channels, Encoding, GeneratedKey, Transfer};
-use crate::domain::core::Error;
-use crate::proto::api;
+use crate::domain::core::{Algorithm, Error, ImplementationProperties};
 
 pub struct FakeProvider {
     name: &'static str,
     kind: &'static str,
     templates: Vec<&'static str>,
-    implementation: api::ImplementationProperties,
+    implementation: ImplementationProperties,
     transfer: Transfer,
     generated: AtomicU32,
 }
@@ -24,7 +23,7 @@ impl FakeProvider {
             name,
             kind: "fake",
             templates: templates.to_vec(),
-            implementation: api::ImplementationProperties::default(),
+            implementation: ImplementationProperties::default(),
             // Like a stateless software provider: its (raw) material is the
             // payload the core stores.
             transfer: Transfer {
@@ -35,7 +34,7 @@ impl FakeProvider {
         }
     }
 
-    pub fn with(mut self, f: impl FnOnce(&mut api::ImplementationProperties)) -> Self {
+    pub fn with(mut self, f: impl FnOnce(&mut ImplementationProperties)) -> Self {
         f(&mut self.implementation);
         self
     }
@@ -76,15 +75,15 @@ impl Backend for FakeProvider {
         ]
     }
 
-    fn implementation(&self) -> api::ImplementationProperties {
+    fn implementation(&self) -> ImplementationProperties {
         self.implementation.clone()
     }
 
-    fn transfer(&self, _algorithm: &api::AlgorithmDetails) -> Transfer {
+    fn transfer(&self, _algorithm: &Algorithm) -> Transfer {
         self.transfer.clone()
     }
 
-    fn generate_key(&self, _algorithm: &api::AlgorithmDetails) -> Result<GeneratedKey, Error> {
+    fn generate_key(&self, _algorithm: &Algorithm) -> Result<GeneratedKey, Error> {
         let n = self.generated.fetch_add(1, Ordering::Relaxed);
         Ok(GeneratedKey {
             private: Zeroizing::new(format!("{}-{n}", self.name).into_bytes()),
