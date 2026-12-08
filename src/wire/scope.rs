@@ -11,7 +11,7 @@ use crate::proto::api::{self, scope_specification::ScopeSpec};
 const OP: &str = "ScopeSpecification::from_proto";
 
 /// The model value of an API enum number; an unknown number is refused.
-pub(crate) fn known<E: TryFrom<i32>>(v: i32, what: &str) -> Result<E, Error> {
+fn known<E: TryFrom<i32>>(v: i32, what: &str) -> Result<E, Error> {
     E::try_from(v).map_err(|_| Error::new(Code::InvalidArgument, OP, format!("unknown {what} {v}")))
 }
 
@@ -29,7 +29,9 @@ pub fn decode(b: &[u8]) -> Result<ScopeSpecification, Error> {
 }
 
 /// The API message, inverse of `from_proto` (`from_proto(&to_proto(s))` is `s`).
-pub fn to_proto(s: &ScopeSpecification) -> api::ScopeSpecification {
+/// Private: a crate-visible function returning a proto value would let any
+/// layer hold one without naming its type (see wire::metadata::for_tests).
+fn to_proto(s: &ScopeSpecification) -> api::ScopeSpecification {
     let security = s.security.map(|s| api::UniversalSecurityProperties {
         security_strength_bits: s.strength_bits,
         nist_security_level: s.nist_level as i32,

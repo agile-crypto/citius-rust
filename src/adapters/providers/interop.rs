@@ -172,7 +172,7 @@ fn export_case(template: &str, algorithm: &Algorithm, published: &api::Algorithm
         hash: hash as i32,
         aad: aad.as_deref().map(hex),
         artifact: hex(&artifact),
-        provider_output: hex(&metadata::output_to_proto(&output).encode_to_vec()),
+        provider_output: hex(&metadata::for_tests::output_to_proto(&output).encode_to_vec()),
         metadata: hex(&encoded[1..]),
     }
 }
@@ -209,7 +209,7 @@ fn check_go_case(c: &Case) -> Result<(), String> {
     let algorithm = api::AlgorithmDetails::decode(&*unhex(&c.algorithm)).map_err(|e| format!("algorithm: {e}"))?;
     let algorithm = model_algorithm(&algorithm).map_err(|e| format!("algorithm: {e}"))?;
     let output = api::ProviderOutput::decode(&*unhex(&c.provider_output)).map_err(|e| format!("output: {e}"))?;
-    let output = metadata::output_from_proto(output).map_err(|e| format!("output: {e}"))?;
+    let output = metadata::for_tests::output_from_proto(output).map_err(|e| format!("output: {e}"))?;
     let public = (!c.public.is_empty()).then(|| (unhex(&c.public), encoding_of(&c.public_encoding)));
     let key = GeneratedKey {
         private: Zeroizing::new(unhex(&c.private)),

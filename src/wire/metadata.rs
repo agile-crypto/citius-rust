@@ -125,7 +125,7 @@ pub fn kind(a: &AlgorithmOutput) -> u8 {
 }
 
 /// The API message of `md`.
-pub fn to_proto(md: &OperationMetadata) -> api::OperationMetadata {
+fn to_proto(md: &OperationMetadata) -> api::OperationMetadata {
     api::OperationMetadata {
         key_version: md.key_version,
         provider_output: Some(output_to_proto(&md.provider_output)),
@@ -138,7 +138,7 @@ pub fn to_proto(md: &OperationMetadata) -> api::OperationMetadata {
 /// The model's metadata. Refuses what no consumer could interpret: no
 /// output kind (an unset oneof is a provider bug), a vendor arm (no
 /// registered provider defines its layout), an unknown digest hash.
-pub fn from_proto(md: api::OperationMetadata) -> Result<OperationMetadata, Error> {
+fn from_proto(md: api::OperationMetadata) -> Result<OperationMetadata, Error> {
     let output = md.provider_output.ok_or_else(|| invalid("metadata has no provider output kind"))?;
     Ok(OperationMetadata {
         key_version: md.key_version,
@@ -151,7 +151,7 @@ pub fn from_proto(md: api::OperationMetadata) -> Result<OperationMetadata, Error
 }
 
 /// The API message of a provider output.
-pub fn output_to_proto(o: &ProviderOutput) -> api::ProviderOutput {
+fn output_to_proto(o: &ProviderOutput) -> api::ProviderOutput {
     let arm = match &o.output {
         AlgorithmOutput::None => Arm::NoOutput(api::NoAlgorithmOutput {}),
         AlgorithmOutput::Aead { nonce, tag_length_bytes } => {
@@ -172,7 +172,7 @@ pub fn output_to_proto(o: &ProviderOutput) -> api::ProviderOutput {
 }
 
 /// The model's provider output; refuses an unset or vendor arm.
-pub fn output_from_proto(o: api::ProviderOutput) -> Result<ProviderOutput, Error> {
+fn output_from_proto(o: api::ProviderOutput) -> Result<ProviderOutput, Error> {
     let output = match o.algorithm_output.ok_or_else(|| invalid("metadata has no provider output kind"))? {
         Arm::NoOutput(_) => AlgorithmOutput::None,
         Arm::AeadOutput(a) => AlgorithmOutput::Aead { nonce: a.nonce, tag_length_bytes: a.tag_length_bytes },
@@ -185,6 +185,24 @@ pub fn output_from_proto(o: api::ProviderOutput) -> Result<ProviderOutput, Error
         Arm::VendorOutput(_) => return Err(vendor_unsupported()),
     };
     Ok(ProviderOutput { encoding: o.encoding, output })
+}
+
+/// The provider-output conversions, for the Go interop test, which
+/// exchanges provider outputs with Go as protobuf. Everywhere else they stay
+/// private: a crate-visible function that returns a proto value would let
+/// any layer hold one without naming its type, which tests/architecture.rs
+/// cannot see.
+#[cfg(test)]
+pub(crate) mod for_tests {
+    use super::*;
+
+    pub(crate) fn output_to_proto(o: &ProviderOutput) -> api::ProviderOutput {
+        super::output_to_proto(o)
+    }
+
+    pub(crate) fn output_from_proto(o: api::ProviderOutput) -> Result<ProviderOutput, Error> {
+        super::output_from_proto(o)
+    }
 }
 
 /// The strict canonical protobuf check (docs/representing_metadata.md §4.1),
