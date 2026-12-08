@@ -22,9 +22,9 @@ pub const API_VERSION: &str = "1.0";
 /// Nothing is chosen at operation time: everything is looked up.
 pub struct CryptoOrchestrator {
     keys: Arc<dyn KeyRepository>,
-    templates: Arc<dyn TemplateRegistry>,
-    providers: Arc<ProviderRegistry>,
-    policy: Arc<dyn Evaluator>,
+    pub(super) templates: Arc<dyn TemplateRegistry>,
+    pub(super) providers: Arc<ProviderRegistry>,
+    pub(super) policy: Arc<dyn Evaluator>,
 }
 
 /// An encryption request (the inputs of agc_encrypt).

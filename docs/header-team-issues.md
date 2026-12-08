@@ -117,6 +117,30 @@ unsafe happens: the library refuses and writes nothing.
 alignment padding. Our implementation already treats them as the latter
 (`ffi/translation/rust_to_c.rs`).
 
+## 7. Two RPCs pinned from an untagged API commit (medium)
+
+**What.** `agile-crypto/api` `main` has added `CryptoService.VerifyWithPublicKey` and
+`CryptoPolicyService.ListAllowedAlgorithms` since v0.3.0, with no release yet; citius-core
+implements both on its `main`. citius-c-api now pins the descriptor at that commit (`7da2c0e`,
+see its `DESCRIPTOR_PROVENANCE.md`) and declares `agc_verify_with_public_key` and
+`agc_list_allowed_algorithms`; citius-rust implements them. In the same change, `name_prefix` of
+`agc_list_policies` became a folder, as in citius-core (`test` lists `test/a`, not `testing`).
+
+**Open for the header owners.**
+- **Repin to the tag** that contains `7da2c0e` once there is one. Nothing else should change: no
+  existing message changed between v0.3.0 and that commit.
+- **`AGC_API_VERSION_MINOR` is still 0.** Two new functions and their structs are a minor version
+  by the `agc_abi.h` rules, but `AGC_API_VERSION_STRING` is also the wire `api_version` in
+  `OperationMetadata`, so bumping it changes every metadata blob. Decide whether the two should
+  part.
+- **`agc_verify_with_public_key_response` reports the ids in fixed arrays**
+  (`AGC_TEMPLATE_ID_MAX`, `AGC_PROVIDER_ID_MAX`, both defined before but unused) rather than in a
+  storage region, so a verification never needs a second call. Confirm 64 bytes is a bound the
+  catalog and provider names will keep.
+- **`ListAllowedAlgorithmsRequest.filters`** is unimplemented in Go (a TODO). The header documents
+  the meaning citius-rust gives it: the templates that serve the intent, matched as
+  `agc_create_key` matches its scope (DEVIATIONS.md G40). Worth agreeing with the Go side.
+
 ---
 
 ## Not issues, for the record

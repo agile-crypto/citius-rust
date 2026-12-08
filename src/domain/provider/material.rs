@@ -89,6 +89,7 @@ impl GeneratedKey {
             private_encoding: self.private_encoding,
             public: self.public.as_ref().map(|(b, e)| (b.as_slice(), *e)),
             state: None,
+            public_only: false,
         }
     }
 }
@@ -105,12 +106,28 @@ pub struct StoredKey<'a> {
     /// The version's provider state; none when the material is read
     /// outside an operation (and in provider tests).
     state: Option<&'a ProviderState>,
+    /// A public key the caller supplied, with no private half
+    /// (`public_only`).
+    public_only: bool,
 }
 
 impl<'a> StoredKey<'a> {
     /// The same key with the provider state of the version it belongs to.
     pub fn with_state(self, state: &'a ProviderState) -> StoredKey<'a> {
         StoredKey { state: Some(state), ..self }
+    }
+
+    /// A caller's public key, for verifying with it: no private half, no
+    /// provider state (so nothing is cached for it), and `private_encoding`
+    /// set to the public key's, which no private-key parser accepts.
+    pub fn public_only(public: &'a [u8], encoding: Encoding) -> StoredKey<'a> {
+        let public = Some((public, encoding));
+        StoredKey { private: &[], private_encoding: encoding, public, state: None, public_only: true }
+    }
+
+    /// Whether this is a caller's public key (`public_only`).
+    pub fn is_public_only(&self) -> bool {
+        self.public_only
     }
 
     /// The version's provider state, if the key came with one.
@@ -132,7 +149,7 @@ impl<'a> StoredKey<'a> {
         if !r.0.is_empty() {
             return Err(Reader::err());
         }
-        Ok(StoredKey { private, private_encoding, public, state: None })
+        Ok(StoredKey { private, private_encoding, public, state: None, public_only: false })
     }
 
     /// Fails unless the private half is encoded as `want`: a provider parses
@@ -157,6 +174,7 @@ impl std::fmt::Debug for StoredKey<'_> {
             .field("private_encoding", &self.private_encoding)
             .field("public", &self.public.map(|(b, e)| (b.len(), e)))
             .field("with_state", &self.state.is_some())
+            .field("public_only", &self.public_only)
             .finish()
     }
 }

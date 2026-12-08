@@ -4,15 +4,15 @@
 use std::ffi::c_char;
 
 use super::crypto::{put, short};
-use crate::app::{CryptoOrchestrator, SignInput, SignRequest, VerifyRequest};
+use crate::app::{CryptoOrchestrator, Encoding, PublicKeyVerifyRequest, SignInput, SignRequest, VerifyRequest};
 use crate::bindings::*;
-use crate::domain::core::hash_output_len;
+use crate::domain::core::{Code, Error, hash_output_len};
 use crate::wire::metadata::{self, MetadataEncoding};
 use crate::app::SignContext;
 use crate::ffi::error::FfiError;
 use crate::ffi::exports::core::context;
 use crate::ffi::guard::{guard, guard_value};
-use crate::ffi::translation::{encoding, kv_list, required_str, slice};
+use crate::ffi::translation::{encoding, kv_list, optional_str, provider_requirements, required_str, slice};
 use crate::ffi::versioned;
 use crate::proto::api::HashAlgorithm;
 
@@ -304,6 +304,96 @@ pub unsafe extern "C" fn agc_digest_verify(
         };
         // SAFETY: resp is NULL or the caller's struct (agc_crypto.h contract).
         unsafe { fail_closed(resp, body) }
+    })
+}
+
+/// The encoding a caller declares for a public key: the two a provider can
+/// take one in (agc_verify_with_public_key_request).
+fn public_key_format(f: agc_key_format) -> Result<Encoding, FfiError> {
+    match f {
+        agc_key_format_AGC_KEY_FORMAT_SPKI => Ok(Encoding::SpkiDer),
+        agc_key_format_AGC_KEY_FORMAT_RAW => Ok(Encoding::Raw),
+        agc_key_format_AGC_KEY_FORMAT_UNSPECIFIED => Err(FfiError::invalid("public_key_format is required")),
+        other => Err(FfiError::invalid(format!("public_key_format {other} is not one a public key is taken in"))),
+    }
+}
+
+/// `s` into a fixed array, NUL-terminated. Catalog and provider ids are
+/// short; one that does not fit is the library's fault, not the caller's.
+fn put_id(dst: &mut [c_char], s: &str) -> Result<(), FfiError> {
+    if s.len() >= dst.len() {
+        let msg = format!("{s:?} does not fit the response's {}-byte field", dst.len());
+        return Err(Error::new(Code::Internal, "agc_verify_with_public_key", msg).into());
+    }
+    for (d, b) in dst.iter_mut().zip(s.bytes()) {
+        *d = b as c_char;
+    }
+    dst[s.len()] = 0;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn agc_verify_with_public_key(
+    ctx: *mut agc_ctx,
+    req: *const agc_verify_with_public_key_request,
+    resp: *mut agc_verify_with_public_key_response,
+) -> agc_rc {
+    guard(|| {
+        // SAFETY: resp is NULL or the caller's struct with struct_size accessible bytes.
+        let mut out = unsafe { versioned::read(resp, "resp") }?;
+        // Fail closed before anything else can fail (D9).
+        out.valid = 0;
+        out.template_id[0] = 0;
+        out.provider_id[0] = 0;
+        // SAFETY: resp passed versioned::read above.
+        unsafe { versioned::write_back(resp, &out) };
+        let result = (|| {
+            // SAFETY: ctx is NULL or a live context (agc_core.h contract).
+            let ctx = unsafe { context(ctx) }?;
+            // SAFETY: req is NULL or the caller's struct with struct_size readable bytes.
+            let r = unsafe { versioned::read(req, "req") }?;
+            // Not consumed by any provider yet; rejected rather than dropped,
+            // as for agc_create_key.
+            if r.provider_configuration.count != 0 {
+                return Err(FfiError::NotImplemented("provider_configuration"));
+            }
+            // SAFETY: the pointers and slices in req are NULL or valid for the
+            // call (agc_crypto.h contract).
+            let _audit_only = unsafe { kv_list(&r.user_context, "user_context") }?;
+            let request = PublicKeyVerifyRequest {
+                // SAFETY: as above.
+                public_key: unsafe { slice(r.public_key, "public_key") }?,
+                encoding: public_key_format(r.public_key_format)?,
+                // SAFETY: as above.
+                message: unsafe { slice(r.input, "input") }?,
+                // SAFETY: as above.
+                signature: unsafe { slice(r.signature, "signature") }?,
+                // SAFETY: as above.
+                context: unsafe { sign_params(r.params) }?,
+                // SAFETY: as above.
+                template_id: unsafe { required_str(r.template_id, "template_id") }?,
+                // SAFETY: as above.
+                policy: unsafe { required_str(r.policy_name, "policy_name") }?,
+                // SAFETY: as above.
+                provider_id: unsafe { optional_str(r.provider_id, "provider_id") }?.map(str::to_owned),
+                // SAFETY: as above.
+                provider_requirements: unsafe { provider_requirements(r.provider_requirements) }?,
+            };
+            let mut ids = Ok(());
+            let valid = ctx.crypto.verify_with_public_key(request, |template, provider| {
+                ids = put_id(&mut out.template_id, template).and_then(|()| put_id(&mut out.provider_id, provider));
+            })?;
+            ids?;
+            if !valid {
+                return Err(FfiError::SignatureInvalid);
+            }
+            out.valid = 1;
+            Ok(())
+        })();
+        debug_assert!(result.is_ok() == (out.valid == 1), "valid is 1 exactly on success");
+        // SAFETY: as above.
+        unsafe { versioned::write_back(resp, &out) };
+        result
     })
 }
 

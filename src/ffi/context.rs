@@ -172,8 +172,8 @@ impl Context {
             keys: KeyOrchestrator::new(keys.clone(), templates.clone(), providers.clone(), policy.clone())
                 .with_locking(locking),
             crypto: CryptoOrchestrator::new(keys.clone(), templates.clone(), providers.clone(), policy.clone()),
-            discovery: Discovery::new(templates, providers),
-            policies: PolicyAdmin::new(policy, keys),
+            discovery: Discovery::new(templates.clone(), providers),
+            policies: PolicyAdmin::new(policy, keys, templates),
         })
     }
 }

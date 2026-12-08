@@ -58,6 +58,8 @@ c_structs!(
     agc_sign_response,
     agc_verify_request,
     agc_verify_response,
+    agc_verify_with_public_key_request,
+    agc_verify_with_public_key_response,
     agc_digest_sign_request,
     agc_digest_verify_request,
     agc_algorithm_details,
@@ -76,6 +78,8 @@ c_structs!(
     agc_read_policy_response,
     agc_list_policies_request,
     agc_policy_summary_response,
+    agc_list_allowed_algorithms_request,
+    agc_list_allowed_algorithms_response,
 );
 
 const SIZE_FIELD: usize = size_of::<usize>();

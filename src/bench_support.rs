@@ -367,8 +367,8 @@ pub mod context_parts {
         Box::new((
             KeyOrchestrator::new(keys.clone(), templates.clone(), providers.clone(), policy.clone()),
             CryptoOrchestrator::new(keys.clone(), templates.clone(), providers.clone(), policy.clone()),
-            Discovery::new(templates, providers),
-            PolicyAdmin::new(policy, keys),
+            Discovery::new(templates.clone(), providers),
+            PolicyAdmin::new(policy, keys, templates),
         ))
     }
 }

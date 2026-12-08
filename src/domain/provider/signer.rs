@@ -1,4 +1,4 @@
-use super::StoredKey;
+use super::{Encoding, StoredKey};
 use crate::domain::core::Error;
 use crate::proto::api;
 
@@ -45,6 +45,24 @@ pub trait Signer: Send + Sync {
     fn verify(
         &self,
         key: StoredKey<'_>,
+        algorithm: &api::AlgorithmDetails,
+        message: &[u8],
+        signature: &[u8],
+        context: &SignContext,
+    ) -> Result<bool, Error>;
+
+    /// The one encoding of a public key this provider parses for the
+    /// algorithm: the one its generated keys carry. Go hardcodes this per
+    /// provider type and template (`publicKeyFormats`) and plans to have
+    /// providers report it, as here.
+    fn public_key_encoding(&self, algorithm: &api::AlgorithmDetails) -> Result<Encoding, Error>;
+
+    /// `verify` with a public key the caller supplies, in
+    /// `public_key_encoding` (Go: VerifyWithPublicKey). A key that does not
+    /// parse is `InvalidKeyMaterial`.
+    fn verify_with_public_key(
+        &self,
+        public_key: &[u8],
         algorithm: &api::AlgorithmDetails,
         message: &[u8],
         signature: &[u8],

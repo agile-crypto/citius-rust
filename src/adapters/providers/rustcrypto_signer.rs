@@ -354,10 +354,15 @@ fn ed25519_secret(key: StoredKey<'_>) -> Result<ExpandedSecretKey, Error> {
 /// use the key that belongs to the secret: a signature made with another
 /// public key leaks the secret (the double-public-key oracle), so it is
 /// never taken from the stored copy. The stored copy, which verification
-/// would otherwise use, must match it.
+/// would otherwise use, must match it. A caller's public key has no secret
+/// and is used as given; nothing signs with it.
 fn ed25519_public<'a>(key: StoredKey<'a>) -> Result<Cached<'a, ed25519_dalek::VerifyingKey>, Error> {
     use ed25519_dalek::pkcs8::DecodePublicKey;
     public_value(key, size_of::<ed25519_dalek::VerifyingKey>(), || {
+        if key.is_public_only() {
+            let spki = public(key, Encoding::SpkiDer)?;
+            return ed25519_dalek::VerifyingKey::from_public_key_der(spki).map_err(|_| bad_key("Ed25519 public key"));
+        }
         let vk = ed25519_dalek::VerifyingKey::from(&ed25519_secret(key)?);
         if let Some((spki, Encoding::SpkiDer)) = key.public
             && ed25519_dalek::VerifyingKey::from_public_key_der(spki).ok() != Some(vk)
@@ -572,6 +577,26 @@ impl Signer for RustCrypto {
         check_entry(s, false)?;
         let ctx = context(s, c)?;
         on_stack(s, MlDsaOp::Verify, || self.verify_message(s, key, message, signature, ctx))
+    }
+
+    fn public_key_encoding(&self, algorithm: &api::AlgorithmDetails) -> Result<Encoding, Error> {
+        // What generate_key records as the public half.
+        Ok(match scheme(algorithm)? {
+            Scheme::Ecdsa { .. } | Scheme::Ed25519 { .. } => Encoding::SpkiDer,
+            Scheme::MlDsa { .. } => Encoding::Raw,
+        })
+    }
+
+    fn verify_with_public_key(
+        &self,
+        public_key: &[u8],
+        algorithm: &api::AlgorithmDetails,
+        message: &[u8],
+        signature: &[u8],
+        c: &SignContext,
+    ) -> Result<bool, Error> {
+        let key = StoredKey::public_only(public_key, self.public_key_encoding(algorithm)?);
+        self.verify(key, algorithm, message, signature, c)
     }
 
     fn sign_digest(

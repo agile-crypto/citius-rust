@@ -1,5 +1,5 @@
-/* agc_crypto.h: agc_sign, agc_verify, agc_digest_sign, agc_digest_verify,
- * agc_hash_algorithm_output_len; agc_metadata.h: agc_metadata_max_encoded_len. */
+/* agc_crypto.h: agc_sign, agc_verify, agc_verify_with_public_key,
+ * agc_digest_sign, agc_digest_verify, agc_hash_algorithm_output_len; agc_metadata.h: agc_metadata_max_encoded_len. */
 #include "agc_test.h"
 
 #define SIGN_POLICY                                                                                  \
@@ -318,6 +318,74 @@ static void verify_fails_closed(agc_ctx *ctx)
     CHECK(resp.valid == 0 && resp.metadata_len > sizeof md);
 }
 
+/* Verifies `s` against the public key alone; returns rc and fills *resp. */
+static agc_rc verify_public(agc_ctx *ctx, const agc_slice *key, agc_key_format format, const char *template_id,
+                            const char *message, const signed_msg *s, agc_verify_with_public_key_response *resp)
+{
+    agc_sign_params sp = no_context();
+    agc_verify_with_public_key_request r;
+    AGC_INIT(&r);
+    r.public_key = *key;
+    r.public_key_format = format;
+    r.input = (agc_slice){(const uint8_t *)message, strlen(message)};
+    r.signature = (agc_slice){s->sig, s->sig_len};
+    r.params = &sp;
+    r.template_id = template_id;
+    r.policy_name = "sig";
+    AGC_INIT(resp);
+    resp->valid = 1; /* the library must clear it */
+    agc_rc rc = agc_verify_with_public_key(ctx, &r, resp);
+    CHECK((rc == AGC_OK) == (resp->valid == 1)); /* D9 */
+    return rc;
+}
+
+static void public_key_verification(agc_ctx *ctx)
+{
+    /* The keys message_signatures created, by template. */
+    static const char *templates[] = {"ecdsa-p256-sha256-der", "ed25519", "ml-dsa-65"};
+    static const agc_key_format formats[] = {AGC_KEY_FORMAT_SPKI, AGC_KEY_FORMAT_SPKI, AGC_KEY_FORMAT_RAW};
+    for (size_t i = 0; i < sizeof templates / sizeof *templates; i++) {
+        static uint8_t storage[8192];
+        agc_key_info_response k;
+        AGC_INIT(&k);
+        k.storage = (agc_buf){storage, sizeof storage};
+        CHECK_RC(agc_read_key(ctx, templates[i], 0, &k), AGC_OK);
+        CHECK(k.key_info.public_key_format == formats[i]); /* what the call takes, as agc_read_key reports it */
+        agc_slice key = k.key_info.public_key;
+
+        agc_sign_params sp = no_context();
+        static signed_msg s;
+        sign(ctx, templates[i], &sp, AGC_ENCODING_WIRE_V1, &s);
+
+        agc_verify_with_public_key_response resp;
+        CHECK_RC(verify_public(ctx, &key, formats[i], templates[i], msg, &s, &resp), AGC_OK);
+        CHECK_STR(resp.template_id, templates[i]);
+        CHECK_STR(resp.provider_id, "rustcrypto");
+        /* Invalid: the rc and valid both say so; the ids are still set. */
+        CHECK_RC(verify_public(ctx, &key, formats[i], templates[i], "another message", &s, &resp),
+                 AGC_ERR_CRYPTO_SIGNATURE_INVALID);
+        CHECK_STR(resp.provider_id, "rustcrypto");
+        /* The one format the provider parses for the template, and no other. */
+        agc_key_format other = formats[i] == AGC_KEY_FORMAT_RAW ? AGC_KEY_FORMAT_SPKI : AGC_KEY_FORMAT_RAW;
+        CHECK_RC(verify_public(ctx, &key, other, templates[i], msg, &s, &resp), AGC_ERR_INVALID_ARGUMENT);
+        CHECK(resp.template_id[0] == 0 && resp.provider_id[0] == 0);
+        CHECK_RC(verify_public(ctx, &key, AGC_KEY_FORMAT_PEM, templates[i], msg, &s, &resp), AGC_ERR_INVALID_ARGUMENT);
+        /* Another template's key does not parse; a template the policy does
+         * not allow is a violation. */
+        agc_slice cut = {key.data, key.len - 1};
+        CHECK_RC(verify_public(ctx, &cut, formats[i], templates[i], msg, &s, &resp), AGC_ERR_INVALID_ARGUMENT);
+        CHECK_RC(verify_public(ctx, &key, formats[i], "aes-256-gcm-128-96", msg, &s, &resp),
+                 AGC_ERR_CRYPTO_POLICY_VIOLATION);
+    }
+
+    agc_verify_with_public_key_response resp;
+    AGC_INIT(&resp);
+    resp.valid = 1;
+    CHECK_RC(agc_verify_with_public_key(ctx, NULL, &resp), AGC_ERR_INVALID_ARGUMENT);
+    CHECK(resp.valid == 0);
+    CHECK_RC(agc_verify_with_public_key(ctx, NULL, NULL), AGC_ERR_INVALID_ARGUMENT);
+}
+
 static void sizing_helpers(agc_ctx *ctx)
 {
     CHECK(agc_hash_algorithm_output_len(AGC_HASH_ALGORITHM_SHA256) == 32);
@@ -353,6 +421,7 @@ int main(void)
     contexts(ctx);
     digest_signatures(ctx);
     verify_fails_closed(ctx);
+    public_key_verification(ctx);
     sizing_helpers(ctx);
     agc_ctx_close(ctx);
     puts("test_sign: ok");

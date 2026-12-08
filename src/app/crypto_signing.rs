@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::crypto_orchestrator::{CryptoOrchestrator, Direction, Resolved, Sizes, no_output, non_empty, require_output};
-use crate::domain::core::{Code, Error, Operation, hash_output_len};
+use crate::domain::core::{Code, Error, Operation, ProviderRequirements, Scope, SignatureScope, hash_output_len};
 use crate::wire::metadata::{self, MetadataEncoding};
-use crate::domain::provider::SignContext;
+use crate::domain::provider::{Encoding, Requirements, SignContext};
 use crate::proto::api::{self, HashAlgorithm};
 
 const OP: &str = "CryptoOrchestrator";
@@ -208,6 +208,101 @@ impl CryptoOrchestrator {
     }
 }
 
+/// A verification against a public key the caller supplies, with no stored
+/// key (agc_verify_with_public_key).
+pub struct PublicKeyVerifyRequest<'a> {
+    pub public_key: &'a [u8],
+    /// The encoding the caller declares; it must be the provider's.
+    pub encoding: Encoding,
+    pub message: &'a [u8],
+    pub signature: &'a [u8],
+    pub context: SignContext,
+    pub template_id: &'a str,
+    pub policy: &'a str,
+    /// A provider the caller names; `None` selects one.
+    pub provider_id: Option<String>,
+    /// Added to the policy's, never relaxing them.
+    pub provider_requirements: ProviderRequirements,
+}
+
+impl CryptoOrchestrator {
+    /// Go's VerifyWithPublicKey: the policy allows verifying with the
+    /// template; the template declares Verify for the scope the context
+    /// implies; the provider is the one named, or the best one for the
+    /// template under the policy's and the request's requirements; and the
+    /// key is in the one encoding that provider parses for the template.
+    /// Like Go, it checks no security floor: verification processes data
+    /// that already exists.
+    ///
+    /// `Ok(false)` is an invalid signature, the answer and not an error (as
+    /// for `Verified`). `chosen` is told the template and provider before
+    /// the verification, so a caller can report them even then.
+    pub fn verify_with_public_key(
+        &self,
+        req: PublicKeyVerifyRequest,
+        chosen: impl FnOnce(&str, &str),
+    ) -> Result<bool, Error> {
+        const OP: &str = "CryptoOrchestrator::verify_with_public_key";
+        non_empty(req.public_key, "public key")?;
+        if req.template_id.is_empty() || req.policy.is_empty() {
+            return Err(Error::new(Code::InvalidArgument, OP, "a template and a policy are required"));
+        }
+        SignInput::Message(req.message).check()?;
+        non_empty(req.signature, "signature")?;
+
+        self.policy.validate_operation(req.policy, Operation::Verify, Some(req.template_id))?;
+        let template = self.templates.get(req.template_id).ok_or_else(|| {
+            Error::new(Code::TemplateNotFound, OP, format!("template {} is not in the catalog", req.template_id))
+        })?;
+        let scope = Scope::Signature(match req.context {
+            SignContext::None => SignatureScope::Standard,
+            SignContext::Domain(_) => SignatureScope::WithContext,
+        });
+        if !template.supports_operation(&scope, api::CryptoOperation::Verify) {
+            return Err(Error::new(
+                Code::KeyOperationNotAllowed,
+                OP,
+                format!("template {} does not declare verification for {scope:?}", template.id()),
+            ));
+        }
+
+        let implementation = self.policy.provider_requirements(req.policy)?.merge(&req.provider_requirements);
+        let provider = self.providers.select(&Requirements {
+            template_id: req.template_id.to_owned(),
+            pinned: req.provider_id,
+            implementation,
+        })?;
+        let signer = provider.as_signer().ok_or_else(|| {
+            Error::new(Code::NotImplemented, OP, format!("provider {} cannot verify", provider.name()))
+        })?;
+        let algorithm = template.info().algorithm.as_ref().expect("templates always have an algorithm");
+        let expected = signer.public_key_encoding(algorithm)?;
+        if req.encoding != expected {
+            return Err(Error::new(
+                Code::InvalidArgument,
+                OP,
+                format!(
+                    "provider {} takes {} public keys as {expected:?}, not {:?}",
+                    provider.name(),
+                    template.id(),
+                    req.encoding
+                ),
+            ));
+        }
+        chosen(template.id(), provider.name());
+        signer.verify_with_public_key(req.public_key, algorithm, req.message, req.signature, &req.context).map_err(
+            |e| match e.code() {
+                // The caller's key, not stored material.
+                Code::InvalidKeyMaterial => {
+                    let msg = format!("the public key is not a {expected:?} key for {}", template.id());
+                    Error::new(Code::InvalidArgument, OP, msg)
+                }
+                _ => e,
+            },
+        )
+    }
+}
+
 /// A signature's metadata. Digest signing records the hash in `digest_hash`,
 /// which digest verification reads it from (Go: DigestSign); WIRE_V1 cannot
 /// carry it, so sizing fails there before any signing work (DV-15).
@@ -237,7 +332,8 @@ mod tests {
     use crate::domain::provider::ProviderRegistry;
 
     const POLICY: &str = r#"{"version": "1",
-        "allowed_templates": ["ed25519", "ecdsa-p256-prehashed-der", "ml-dsa-44", "aes-256-gcm-128-96"],
+        "allowed_templates": ["ed25519", "ecdsa-p256-prehashed-der", "ml-dsa-44", "aes-256-gcm-128-96",
+            "ecdsa-p256-sha256-der"],
         "allowed_operations": {"key_operations":
             ["create_key", "sign", "verify", "digest_sign", "digest_verify", "encrypt"]}}"#;
 
@@ -536,5 +632,91 @@ mod tests {
         let req = verify("k", SignInput::Message(b"m"), &s, SignContext::None);
         assert!(crypto.verify_admitting(req, Some(MetadataEncoding::Protobuf), admit).unwrap().valid);
         assert_eq!(counting.lookups.swap(0, Relaxed), 1, "verify");
+    }
+
+    /// The public half of `name`'s current version, as agc_read_key reports it.
+    fn public_key(w: &World, name: &str) -> (Vec<u8>, Encoding) {
+        w.keys.read_key(name, None).unwrap().public_key.expect("an asymmetric key has a public half")
+    }
+
+    fn by_public_key<'a>(
+        key: &'a (Vec<u8>, Encoding),
+        template_id: &'a str,
+        message: &'a [u8],
+        signature: &'a [u8],
+        context: SignContext,
+    ) -> PublicKeyVerifyRequest<'a> {
+        PublicKeyVerifyRequest {
+            public_key: &key.0,
+            encoding: key.1,
+            message,
+            signature,
+            context,
+            template_id,
+            policy: "p",
+            provider_id: None,
+            provider_requirements: ProviderRequirements::default(),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "third-party signing is too slow under Miri")]
+    fn a_signature_verifies_with_the_public_key_alone() {
+        let w = world();
+        for (template, scope, context) in [
+            ("ed25519", SignatureScope::Standard, SignContext::None),
+            ("ecdsa-p256-sha256-der", SignatureScope::Standard, SignContext::None),
+            ("ml-dsa-44", SignatureScope::Standard, SignContext::None),
+            ("ml-dsa-44", SignatureScope::WithContext, SignContext::Domain(b"app".to_vec())),
+        ] {
+            let name = format!("{template}-{scope:?}");
+            create(&w, &name, template, scope);
+            let s = w.crypto.sign(sign(&name, SignInput::Message(b"hello"), context.clone())).unwrap();
+            let key = public_key(&w, &name);
+
+            let mut chosen = None;
+            let req = by_public_key(&key, template, b"hello", &s.signature, context.clone());
+            let valid = w.crypto.verify_with_public_key(req, |t, p| chosen = Some((t.to_owned(), p.to_owned())));
+            assert!(valid.unwrap(), "{name}");
+            assert_eq!(chosen, Some((template.to_owned(), "rustcrypto".to_owned())));
+
+            let req = by_public_key(&key, template, b"hellO", &s.signature, context);
+            assert!(!w.crypto.verify_with_public_key(req, |_, _| ()).unwrap(), "{name}: invalid, not an error");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "third-party signing is too slow under Miri")]
+    fn verifying_with_a_public_key_checks_key_template_and_policy() {
+        let w = world();
+        create(&w, "k", "ed25519", SignatureScope::Standard);
+        let s = w.crypto.sign(sign("k", SignInput::Message(b"hello"), SignContext::None)).unwrap();
+        let key = public_key(&w, "k");
+        let ok = || by_public_key(&key, "ed25519", b"hello", &s.signature, SignContext::None);
+        let run = |req| w.crypto.verify_with_public_key(req, |_, _| ());
+
+        // The provider takes Ed25519 public keys as SPKI only.
+        let raw = (key.0.clone(), Encoding::Raw);
+        let as_raw = PublicKeyVerifyRequest { public_key: &raw.0, encoding: raw.1, ..ok() };
+        assert_eq!(code(run(as_raw)), Code::InvalidArgument);
+        // A key that does not parse is the caller's error.
+        assert_eq!(code(run(PublicKeyVerifyRequest { public_key: b"not a key", ..ok() })), Code::InvalidArgument);
+        assert_eq!(code(run(PublicKeyVerifyRequest { public_key: b"", ..ok() })), Code::InvalidArgument);
+        // Ed25519 declares no context-bearing scope; a prehashed template no
+        // message verification.
+        let with_context = PublicKeyVerifyRequest { context: SignContext::Domain(b"app".to_vec()), ..ok() };
+        assert_eq!(code(run(with_context)), Code::KeyOperationNotAllowed);
+        let prehashed = PublicKeyVerifyRequest { template_id: "ecdsa-p256-prehashed-der", ..ok() };
+        assert_eq!(code(run(prehashed)), Code::KeyOperationNotAllowed);
+        // The policy decides the template and the operation.
+        assert_eq!(code(run(PublicKeyVerifyRequest { template_id: "ml-dsa-65", ..ok() })), Code::PolicyViolation);
+        w.policy.create_policy("sign-only", r#"{"version": "1", "allowed_templates": ["ed25519"],
+            "allowed_operations": {"key_operations": ["sign"]}}"#).unwrap();
+        assert_eq!(code(run(PublicKeyVerifyRequest { policy: "sign-only", ..ok() })), Code::PolicyViolation);
+        assert_eq!(code(run(PublicKeyVerifyRequest { policy: "none", ..ok() })), Code::PolicyNotFound);
+        // A named provider is used or the call fails.
+        let pinned = PublicKeyVerifyRequest { provider_id: Some("hsm".into()), ..ok() };
+        assert!(run(pinned).is_err());
+        assert!(run(ok()).unwrap());
     }
 }

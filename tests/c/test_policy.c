@@ -1,4 +1,5 @@
-/* agc_policy.h: policy CRUD and listing, and how policies govern create_key. */
+/* agc_policy.h: policy CRUD, listing and allowed algorithms, and how policies
+ * govern create_key. */
 #include "agc_test.h"
 
 static void crud(agc_ctx *ctx)
@@ -47,12 +48,15 @@ static void crud(agc_ctx *ctx)
 
 static void listing(agc_ctx *ctx)
 {
-    CHECK_RC(create_policy(ctx, "team-b", "{}"), AGC_OK);
-    CHECK_RC(create_policy(ctx, "team-a", "{}"), AGC_OK);
+    /* name_prefix is a folder: "team" holds team/a and team/x/b at any
+     * depth, but neither "team" itself nor "teams/c". */
+    const char *names[] = {"team/x/b", "team/a", "team", "teams/c"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        CHECK_RC(create_policy(ctx, names[i], "{}"), AGC_OK);
 
     agc_list_policies_request req;
     AGC_INIT(&req);
-    req.name_prefix = "team-";
+    req.name_prefix = "team/"; /* the trailing slash does not matter */
     agc_policy_iter *it = NULL;
     CHECK_RC(agc_list_policies(ctx, &req, &it), AGC_OK);
 
@@ -61,7 +65,7 @@ static void listing(agc_ctx *ctx)
     agc_policy_summary_response s;
     AGC_INIT(&s);
     s.storage = (agc_buf){storage, sizeof storage};
-    const char *want[] = {"team-a", "team-b"};
+    const char *want[] = {"team/a", "team/x/b"};
     int n = 0;
     agc_rc rc;
     while ((rc = agc_policy_iter_next(it, &s)) == AGC_OK) {
@@ -74,6 +78,47 @@ static void listing(agc_ctx *ctx)
     CHECK(n == 2);
     agc_policy_iter_free(it);
     agc_policy_iter_free(NULL);
+}
+
+static void allowed_algorithms(agc_ctx *ctx)
+{
+    agc_list_allowed_algorithms_request req;
+    AGC_INIT(&req);
+    req.policy_name = "default";
+    agc_list_allowed_algorithms_response r;
+    AGC_INIT(&r);
+    CHECK_RC(agc_list_allowed_algorithms(ctx, &req, &r), AGC_ERR_BUFFER_TOO_SMALL); /* size query, exact */
+    size_t needed = r.storage_used;
+    CHECK(needed > 0);
+    static uint8_t storage[512];
+    r.storage = (agc_buf){storage, needed};
+    CHECK_RC(agc_list_allowed_algorithms(ctx, &req, &r), AGC_OK);
+    CHECK(r.storage_used == needed);
+    CHECK_STR(r.policy_name, "default");
+    CHECK(r.policy_version == 1);
+    /* DEFAULT_POLICY's templates, in its order. */
+    const char *all[] = {"aes-128-gcm-128-96", "chacha20-poly1305", "ecdsa-p256-sha256-der", "ml-dsa-65"};
+    CHECK(r.allowed_templates_count == 4);
+    for (size_t i = 0; i < 4; i++)
+        CHECK_STR(r.allowed_templates[i], all[i]);
+    CHECK(r.legacy_templates_count == 0); /* the rules language has no such list */
+
+    /* A filter keeps those that serve the intent. */
+    agc_scope_spec sig;
+    AGC_INIT(&sig);
+    sig.kind = AGC_SCOPE_KIND_SIGNATURE;
+    sig.u.signature.scope = AGC_SIGNATURE_SCOPE_STANDARD;
+    req.filters = &sig;
+    r.storage = (agc_buf){storage, sizeof storage};
+    CHECK_RC(agc_list_allowed_algorithms(ctx, &req, &r), AGC_OK);
+    CHECK(r.allowed_templates_count == 2);
+    CHECK_STR(r.allowed_templates[0], "ecdsa-p256-sha256-der");
+    CHECK_STR(r.allowed_templates[1], "ml-dsa-65");
+
+    req.policy_name = "missing";
+    CHECK_RC(agc_list_allowed_algorithms(ctx, &req, &r), AGC_ERR_CRYPTO_POLICY_NOT_FOUND);
+    req.policy_name = NULL;
+    CHECK_RC(agc_list_allowed_algorithms(ctx, &req, &r), AGC_ERR_INVALID_ARGUMENT);
 }
 
 static agc_rc create(agc_ctx *ctx, agc_create_key_params *p)
@@ -146,6 +191,7 @@ int main(void)
     agc_ctx *ctx = open_embedded();
     crud(ctx);
     listing(ctx);
+    allowed_algorithms(ctx);
     policies_govern_key_creation(ctx);
     agc_ctx_close(ctx);
     default_policy_from_config();

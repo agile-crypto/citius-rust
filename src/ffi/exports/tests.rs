@@ -10,8 +10,9 @@ use crate::bindings::*;
 // Explicit, so the names mean our implementations, not bindgen's declarations.
 use super::{
     agc_create_key, agc_create_policy, agc_ctx_close, agc_ctx_open, agc_delete_policy, agc_key_iter_free,
-    agc_key_iter_next, agc_last_error, agc_list_keys, agc_list_policies, agc_policy_iter_free, agc_policy_iter_next,
-    agc_rc_message, agc_rc_name, agc_read_key, agc_read_policy, agc_update_policy,
+    agc_key_iter_next, agc_last_error, agc_list_allowed_algorithms, agc_list_keys, agc_list_policies,
+    agc_policy_iter_free, agc_policy_iter_next, agc_rc_message, agc_rc_name, agc_read_key, agc_read_policy,
+    agc_update_policy, agc_verify_with_public_key,
 };
 
 /// The policy `open()` creates as "default": AEAD keys with one template.
@@ -271,14 +272,15 @@ fn a_policy_with_keys_cannot_be_deleted() {
 }
 
 #[test]
-fn listing_policies_by_prefix_and_retrying_a_small_buffer() {
+fn listing_policies_in_a_folder_and_retrying_a_small_buffer() {
     let ctx = open();
-    for name in [c"team-b", c"team-a", c"other"] {
+    // A folder, not a string prefix: "team" holds neither "team" nor "teams".
+    for name in [c"team/b", c"team/a", c"team", c"teams/c", c"other"] {
         assert_eq!(create_policy(ctx, name, c"{}"), AGC_OK as agc_rc);
     }
     let mut req: agc_list_policies_request = zeroed();
     req.struct_size = size_of::<agc_list_policies_request>();
-    req.name_prefix = c"team-".as_ptr();
+    req.name_prefix = c"team".as_ptr();
     let mut it = ptr::null_mut();
     // SAFETY: ctx is open; req and it are live.
     assert_eq!(unsafe { agc_list_policies(ctx, &req, &mut it) }, AGC_OK as agc_rc);
@@ -290,7 +292,7 @@ fn listing_policies_by_prefix_and_retrying_a_small_buffer() {
     // A NULL region first: BUFFER_TOO_SMALL, and the cursor stays.
     // SAFETY: it is live; out is a live local.
     assert_eq!(unsafe { agc_policy_iter_next(it, &mut out) }, AGC_ERR_BUFFER_TOO_SMALL);
-    assert_eq!(out.storage_used, "team-a".len() + 1 + "json".len() + 1, "name and format");
+    assert_eq!(out.storage_used, "team/a".len() + 1 + "json".len() + 1, "name and format");
     out.storage = agc_buf { data: storage.as_mut_ptr(), cap: storage.len() };
     loop {
         // SAFETY: as above; out.storage points to `storage`.
@@ -305,7 +307,7 @@ fn listing_policies_by_prefix_and_retrying_a_small_buffer() {
             }
         }
     }
-    assert_eq!(names, ["team-a", "team-b"]);
+    assert_eq!(names, ["team/a", "team/b"]);
     // SAFETY: it came from agc_list_policies; freeing NULL is allowed.
     unsafe {
         agc_policy_iter_free(it);
@@ -616,4 +618,65 @@ mod sign {
         assert_eq!(last_error().rc, AGC_ERR_CRYPTO_KEY_NOT_FOUND);
         close(ctx);
     }
+}
+
+#[test]
+fn allowed_algorithms_are_sized_then_written_into_storage() {
+    let ctx = open();
+    let doc = cr#"{"version": "1", "allowed_templates": ["aes-128-gcm-128-96", "ed25519"]}"#;
+    assert_eq!(create_policy(ctx, c"two", doc), AGC_OK as agc_rc);
+    let mut req: agc_list_allowed_algorithms_request = zeroed();
+    req.struct_size = size_of::<agc_list_allowed_algorithms_request>();
+    req.policy_name = c"two".as_ptr();
+    let mut out: agc_list_allowed_algorithms_response = zeroed();
+    out.struct_size = size_of::<agc_list_allowed_algorithms_response>();
+    // SAFETY: ctx is open; req, out and the strings are live.
+    assert_eq!(unsafe { agc_list_allowed_algorithms(ctx, &req, &mut out) }, AGC_ERR_BUFFER_TOO_SMALL);
+    let needed = out.storage_used;
+    let mut storage = vec![0u64; needed.div_ceil(8)]; // aligned, as malloc'd storage is
+    out.storage = agc_buf { data: storage.as_mut_ptr().cast(), cap: needed };
+    // SAFETY: as above; out.storage points to `storage`.
+    assert_eq!(unsafe { agc_list_allowed_algorithms(ctx, &req, &mut out) }, AGC_OK as agc_rc);
+    assert_eq!((s(out.policy_name), out.policy_version, out.storage_used), ("two", 1, needed));
+    // SAFETY: the library wrote allowed_templates_count pointers into storage.
+    let allowed = unsafe { std::slice::from_raw_parts(out.allowed_templates, out.allowed_templates_count) };
+    assert_eq!(allowed.iter().map(|&p| s(p)).collect::<Vec<_>>(), ["aes-128-gcm-128-96", "ed25519"]);
+    assert_eq!(out.legacy_templates_count, 0);
+
+    req.policy_name = ptr::null();
+    // SAFETY: as above.
+    assert_eq!(unsafe { agc_list_allowed_algorithms(ctx, &req, &mut out) }, AGC_ERR_INVALID_ARGUMENT);
+    close(ctx);
+}
+
+#[test]
+fn verifying_with_a_public_key_fails_closed() {
+    let ctx = open();
+    let mut out: agc_verify_with_public_key_response = zeroed();
+    out.struct_size = size_of::<agc_verify_with_public_key_response>();
+    out.valid = 1;
+    out.provider_id[0] = b'x' as c_char;
+    // SAFETY: ctx is open; out is live; a NULL request is allowed (and refused).
+    assert_eq!(unsafe { agc_verify_with_public_key(ctx, ptr::null(), &mut out) }, AGC_ERR_INVALID_ARGUMENT);
+    assert_eq!((out.valid, out.provider_id[0]), (0, 0), "cleared before anything could fail");
+
+    // A key in a format no provider takes a public key in: refused before
+    // any provider is chosen.
+    let mut params: agc_sign_params = zeroed();
+    params.struct_size = size_of::<agc_sign_params>();
+    params.kind = agc_sign_params_kind_AGC_SIGN_PARAMS_NO_CONTEXT;
+    let mut req: agc_verify_with_public_key_request = zeroed();
+    req.struct_size = size_of::<agc_verify_with_public_key_request>();
+    req.public_key = agc_slice { data: b"key".as_ptr(), len: 3 };
+    req.public_key_format = agc_key_format_AGC_KEY_FORMAT_PKCS8;
+    req.input = agc_slice { data: b"m".as_ptr(), len: 1 };
+    req.signature = agc_slice { data: b"s".as_ptr(), len: 1 };
+    req.params = &params;
+    req.template_id = c"ed25519".as_ptr();
+    req.policy_name = c"default".as_ptr();
+    out.valid = 1;
+    // SAFETY: as above; req and everything it points to are live.
+    assert_eq!(unsafe { agc_verify_with_public_key(ctx, &req, &mut out) }, AGC_ERR_INVALID_ARGUMENT);
+    assert_eq!(out.valid, 0);
+    close(ctx);
 }

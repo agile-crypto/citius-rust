@@ -488,6 +488,42 @@ static agc_rc do_verify(void *state, uint8_t *b0, size_t c0, uint8_t *b1, size_t
     return rc;
 }
 
+/* Verification with the public key alone (no output region): the key, the
+ * message, the signature and every string end at a guard page. */
+static void verify_public_at_edge(const sign_state *s, enum side side)
+{
+    static uint8_t storage[8192];
+    agc_key_info_response k;
+    AGC_INIT(&k);
+    k.storage = (agc_buf){storage, sizeof storage};
+    CHECK_RC(agc_read_key(ctx, s->key, 0, &k), AGC_OK);
+    uint8_t *pk = edge_copy(k.key_info.public_key.data, k.key_info.public_key.len, side);
+    agc_sign_params *sp = edge_sign_params();
+    agc_verify_with_public_key_request r;
+    AGC_INIT(&r);
+    r.public_key = (agc_slice){pk, k.key_info.public_key.len};
+    r.public_key_format = k.key_info.public_key_format;
+    r.input = (agc_slice){s->msg, s->msg_len};
+    r.signature = (agc_slice){s->sig, s->sig_len};
+    r.params = sp;
+    r.template_id = edge_str(s->key); /* keys here are named after their template */
+    r.policy_name = edge_str("bounds");
+    agc_verify_with_public_key_request *rp = edge_copy(&r, sizeof r, END);
+    agc_verify_with_public_key_response o;
+    AGC_INIT(&o);
+    agc_verify_with_public_key_response *op = edge_copy(&o, sizeof o, END);
+    CHECK_RC(agc_verify_with_public_key(ctx, rp, op), AGC_OK);
+    CHECK(op->valid == 1);
+    CHECK_STR(op->template_id, s->key);
+    calls++;
+    edge_free(op);
+    edge_free(rp);
+    edge_free(r.policy_name);
+    edge_free(r.template_id);
+    edge_free(sp);
+    edge_free(pk);
+}
+
 static void signatures(void)
 {
     static const struct {
@@ -516,6 +552,8 @@ static void signatures(void)
             s.md_len = md_len;
             snprintf(what, sizeof what, "verify %s", list[i].t);
             sweep(what, do_verify, &s, 1, 1, ALIGN_ANY);
+            if (!list[i].digest)
+                verify_public_at_edge(&s, side);
             edge_free(s.sig);
             edge_free(s.md);
             edge_free(s.msg);
@@ -603,6 +641,31 @@ static agc_rc do_read_policy(void *state, uint8_t *b0, size_t c0, uint8_t *b1, s
     return rc;
 }
 
+static agc_rc do_allowed_algorithms(void *state, uint8_t *b0, size_t c0, uint8_t *b1, size_t c1, size_t *l0,
+                                    size_t *l1)
+{
+    (void)state;
+    (void)b1;
+    (void)c1;
+    agc_list_allowed_algorithms_request q;
+    AGC_INIT(&q);
+    q.policy_name = edge_str("bounds");
+    agc_list_allowed_algorithms_request *qp = edge_copy(&q, sizeof q, END);
+    agc_list_allowed_algorithms_response r;
+    AGC_INIT(&r);
+    r.storage = (agc_buf){b0, c0};
+    agc_list_allowed_algorithms_response *rp = edge_copy(&r, sizeof r, END);
+    agc_rc rc = agc_list_allowed_algorithms(ctx, qp, rp);
+    *l0 = rp->storage_used;
+    *l1 = UNUSED;
+    if (rc == AGC_OK)
+        CHECK(rp->allowed_templates_count == 8 && strcmp(rp->allowed_templates[7], "ecdsa-p256-prehashed-der") == 0);
+    edge_free(rp);
+    edge_free(qp);
+    edge_free(q.policy_name);
+    return rc;
+}
+
 static agc_rc do_get_template(void *state, uint8_t *b0, size_t c0, uint8_t *b1, size_t c1, size_t *l0, size_t *l1)
 {
     (void)b1;
@@ -671,6 +734,7 @@ static void storage_regions(void)
     sweep("create_key storage", do_create_key, NULL, 1, 0, ALIGN_STORAGE);
     sweep("read_key storage", do_read_key, "ml-dsa-44", 1, 0, ALIGN_STORAGE);
     sweep("read_policy storage", do_read_policy, NULL, 1, 0, ALIGN_STORAGE);
+    sweep("list_allowed_algorithms storage", do_allowed_algorithms, NULL, 1, 0, ALIGN_STORAGE);
     sweep("get_template storage", do_get_template, "ml-dsa-44", 1, 0, ALIGN_STORAGE);
     sweep("get_template storage", do_get_template, "aes-256-gcm-128-96", 1, 0, ALIGN_STORAGE);
 
@@ -795,6 +859,28 @@ static void struct_sizes(void)
         (void)agc_sign(ctx, &r2, &so);
     });
     EACH_SIZE(agc_sign_response, so, (void)agc_sign(ctx, &sr, so_at));
+    agc_verify_with_public_key_request vr;
+    AGC_INIT(&vr);
+    vr.public_key = (agc_slice){(const uint8_t *)"key", 3};
+    vr.public_key_format = AGC_KEY_FORMAT_SPKI;
+    vr.input = sr.input;
+    vr.signature = (agc_slice){sig, 64};
+    vr.params = &sp;
+    vr.template_id = "ed25519";
+    vr.policy_name = "bounds";
+    agc_verify_with_public_key_response vo;
+    AGC_INIT(&vo);
+    EACH_SIZE(agc_verify_with_public_key_request, vr, (void)agc_verify_with_public_key(ctx, vr_at, &vo));
+    EACH_SIZE(agc_verify_with_public_key_response, vo, (void)agc_verify_with_public_key(ctx, &vr, vo_at));
+    uint8_t names[512];
+    agc_list_allowed_algorithms_request ar;
+    AGC_INIT(&ar);
+    ar.policy_name = "bounds";
+    agc_list_allowed_algorithms_response ao;
+    AGC_INIT(&ao);
+    ao.storage = (agc_buf){names, sizeof names};
+    EACH_SIZE(agc_list_allowed_algorithms_request, ar, (void)agc_list_allowed_algorithms(ctx, ar_at, &ao));
+    EACH_SIZE(agc_list_allowed_algorithms_response, ao, (void)agc_list_allowed_algorithms(ctx, &ar, ao_at));
     EACH_SIZE(agc_error_detail, ed, (void)agc_last_error(ed_at));
     EACH_SIZE(agc_ctx_config, cfg, {
         agc_ctx *c2 = NULL;
