@@ -1,0 +1,17 @@
+{
+  "managed_by": "factory console",
+  "project": "citius-agent-project",
+  "skills": {
+    "code-graph": {
+      "sha": "",
+      "source": "in-house",
+      "hash": "2abfb6eff053"
+    },
+    "factory-knowledge": {
+      "sha": "",
+      "source": "in-house",
+      "hash": "ae949441756c"
+    }
+  },
+  "agents_md": "6be522735eb2"
+}
