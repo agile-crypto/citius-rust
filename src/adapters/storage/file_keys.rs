@@ -17,7 +17,7 @@
 //!   repository.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -41,29 +41,67 @@ pub struct WrappingKey(SecretBytes);
 
 impl WrappingKey {
     /// Reads the key from `path`: exactly 32 bytes, in a regular file that
-    /// neither the group nor others can read (Unix), so the key that guards
-    /// every stored key is not itself left readable.
+    /// neither the group nor others can read and that belongs to this
+    /// process's user or root (Unix), so the key that guards every stored key
+    /// is not itself left readable or controlled by someone else.
     /// With `Locking::Required` it fails (`ResourceExhausted`) if the key
     /// cannot be locked in RAM.
+    ///
+    /// The file is opened once and every check is made on that handle, so
+    /// the file that is checked is the file that is read: swapping the path
+    /// between the two steps achieves nothing. A symlink is followed (secret
+    /// mounts such as Kubernetes' are symlinks); the checks apply to its
+    /// target.
     pub fn from_file(path: &Path, locking: Locking) -> Result<WrappingKey, Error> {
         const OP: &str = "WrappingKey::from_file";
         let invalid = |m: String| Error::new(Code::InvalidArgument, OP, format!("{}: {m}", path.display()));
-        let meta = fs::metadata(path).map_err(|e| invalid(format!("cannot read the wrapping key: {e}")))?;
+        let unreadable = |e: std::io::Error| invalid(format!("cannot read the wrapping key: {e}"));
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Without O_NONBLOCK, opening a FIFO would block until someone writes
+        // to it, before the check below could refuse it. Reads of a regular
+        // file ignore the flag.
+        #[cfg(all(unix, not(miri)))]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let mut file = options.open(path).map_err(unreadable)?;
+        let meta = file.metadata().map_err(unreadable)?;
         if !meta.is_file() {
             return Err(invalid("the wrapping key is not a regular file".into()));
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             if meta.permissions().mode() & 0o077 != 0 {
                 return Err(invalid("the wrapping key is readable by group or others; restrict it to 0600".into()));
             }
+            // Not under Miri: its geteuid returns a fixed made-up uid, not
+            // the real owner of the files it opens.
+            #[cfg(not(miri))]
+            {
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid && meta.uid() != 0 {
+                    return Err(invalid("the wrapping key belongs to another user".into()));
+                }
+            }
         }
-        let bytes = Zeroizing::new(fs::read(path).map_err(|e| invalid(format!("cannot read the wrapping key: {e}")))?);
-        if bytes.len() != 32 {
-            return Err(invalid(format!("the wrapping key must be 32 bytes, not {}", bytes.len())));
+        // A fixed buffer, not a Vec: nothing reallocates, so no stray copy of
+        // the key is left behind; one byte more shows a file that is too long.
+        let mut bytes = Zeroizing::new([0u8; 33]);
+        let mut len = 0;
+        while len < bytes.len() {
+            match file.read(&mut bytes[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(unreadable(e)),
+            }
         }
-        let key = SecretBytes::new_with(&bytes, locking).map_err(|e| held_error(OP, "the wrapping key", e))?;
+        if len != 32 {
+            let size = if len > 32 { meta.len().to_string() } else { len.to_string() };
+            return Err(invalid(format!("the wrapping key must be 32 bytes, not {size}")));
+        }
+        let key = SecretBytes::new_with(&bytes[..32], locking).map_err(|e| held_error(OP, "the wrapping key", e))?;
         Ok(WrappingKey(key))
     }
 
@@ -617,8 +655,36 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(WrappingKey::from_file(&p, Locking::BestEffort).is_ok());
         fs::write(&p, [1u8; 16]).unwrap();
-        assert_eq!(code(&p), Code::InvalidArgument, "wrong length");
+        assert_eq!(code(&p), Code::InvalidArgument, "too short");
+        fs::write(&p, [1u8; 33]).unwrap();
+        assert_eq!(code(&p), Code::InvalidArgument, "too long");
         assert_eq!(code(&d.join("none")), Code::InvalidArgument);
+        assert_eq!(code(&d), Code::InvalidArgument, "a directory");
+        // A symlink is followed, and its target is what gets checked.
+        fs::write(&p, [1u8; 32]).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(WrappingKey::from_file(&link, Locking::BestEffort).is_ok());
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(code(&link), Code::InvalidArgument, "world-readable target");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Opening a FIFO must not hang waiting for a writer: it is refused as
+    /// not a regular file.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "Miri cannot create a FIFO")]
+    fn a_fifo_is_refused_without_blocking() {
+        let d = dir("wkfifo");
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("wk");
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let e = WrappingKey::from_file(&p, Locking::BestEffort).err().unwrap();
+        assert_eq!(e.code(), Code::InvalidArgument);
+        assert!(e.message().contains("not a regular file"), "{}", e.message());
         let _ = fs::remove_dir_all(&d);
     }
 

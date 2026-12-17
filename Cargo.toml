@@ -2,6 +2,9 @@
 name = "agilecrypto"
 version = "1.0.0"
 edition = "2024"
+# Lowest toolchain that builds and passes the tests (atomic try_update is
+# stable from 1.95). Checked by hand with rustup; CI uses stable.
+rust-version = "1.95"
 
 [dependencies]
 # Every crate that holds key-derived state is built with "zeroize": without
