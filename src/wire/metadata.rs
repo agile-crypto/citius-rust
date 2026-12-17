@@ -208,6 +208,8 @@ pub(crate) mod for_tests {
 /// The strict canonical protobuf check (docs/representing_metadata.md §4.1),
 /// against an explicit schema of `OperationMetadata`.
 mod canonical {
+    use std::collections::HashSet;
+
     use super::{invalid, vendor_unsupported};
     use crate::domain::core::Error;
 
@@ -284,7 +286,12 @@ mod canonical {
     pub fn check(mut b: &[u8], schema: &[Field]) -> Result<(), Error> {
         let mut last: Option<u64> = None;
         let mut oneof_set = false;
-        let mut map_keys: Vec<Vec<u8>> = Vec::new();
+        // A set, not a list: the blob is untrusted and can hold millions of
+        // entries, and a linear scan per entry would make the check quadratic.
+        // The keys borrow from the blob. Map order is not canonical (Go's
+        // default marshal does not sort maps), so a sorted-order check would
+        // refuse real blobs.
+        let mut map_keys: HashSet<&[u8]> = HashSet::new();
         while !b.is_empty() {
             let (tag, n) = varint(b)?;
             b = &b[n..];
@@ -338,11 +345,9 @@ mod canonical {
                         Kind::Message(inner) => check(value, inner)?,
                         Kind::MapEntry => {
                             check(value, MAP_ENTRY)?;
-                            let key = map_key(value)?;
-                            if map_keys.contains(&key) {
+                            if !map_keys.insert(map_key(value)?) {
                                 return Err(invalid("metadata has a duplicate map key"));
                             }
-                            map_keys.push(key);
                         }
                         _ => {}
                     }
@@ -355,18 +360,18 @@ mod canonical {
     }
 
     /// The key of a validated map entry ("" if absent).
-    fn map_key(entry: &[u8]) -> Result<Vec<u8>, Error> {
+    fn map_key(entry: &[u8]) -> Result<&[u8], Error> {
         let mut b = entry;
         while !b.is_empty() {
             let (tag, n) = varint(b)?;
             let (len, m) = varint(&b[n..])?;
             let value = &b[n + m..n + m + len as usize];
             if tag >> 3 == 1 {
-                return Ok(value.to_vec());
+                return Ok(value);
             }
             b = &b[n + m + len as usize..];
         }
-        Ok(Vec::new())
+        Ok(&[])
     }
 }
 
@@ -651,6 +656,41 @@ mod tests {
         reject(pb, &hex("0801120352"), "runs past its end");
         // Two user-context entries {"k": ""} with the same key.
         reject(pb, &hex("08011202520022030a016b22030a016b"), "duplicate map key");
+    }
+
+    /// The no_output golden vector followed by `n` user-context entries
+    /// {key: ""} with distinct 6-digit keys ("000000", "000001", ...), then
+    /// `extra` raw entry bytes.
+    fn many_map_entries(n: u32, extra: &[u8]) -> Vec<u8> {
+        let mut body = hex("080112025200");
+        for i in 0..n {
+            body.extend_from_slice(&[0x22, 0x08, 0x0a, 0x06]);
+            body.extend_from_slice(format!("{i:06}").as_bytes());
+        }
+        body.extend_from_slice(extra);
+        body
+    }
+
+    #[test]
+    fn duplicate_map_keys_are_found_far_apart() {
+        let pb = MetadataEncoding::Protobuf;
+        // Key "000000" again, after 1000 distinct ones.
+        reject(pb, &many_map_entries(1000, b"\x22\x08\x0a\x06000000"), "duplicate map key");
+    }
+
+    /// RESEXHAUST-001: with a list of keys, this blob needed about 1.25e11
+    /// key comparisons.
+    #[test]
+    #[cfg_attr(miri, ignore = "half a million entries is too slow under Miri")]
+    fn many_distinct_map_keys_decode_in_linear_time() {
+        let pb = MetadataEncoding::Protobuf;
+        let n = 500_000;
+        let start = std::time::Instant::now();
+        let md = decode(pb, &with_byte(pb, &many_map_entries(n, &[]))).unwrap();
+        assert_eq!(md.user_context.len(), n as usize);
+        // Generous, to stay stable on slow CI machines; see the commit
+        // message for measured times.
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
     }
 
     #[test]
